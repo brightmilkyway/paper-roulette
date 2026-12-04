@@ -23,20 +23,42 @@
   <section class="panel map-panel">
     <div class="panel-heading">
       <div>
-        <p class="eyebrow">CLASSICAL MDS ON COSINE DISTANCE</p>
+        <p class="eyebrow" id="method-eyebrow">DIMENSIONALITY REDUCTION ON COSINE GEOMETRY</p>
         <h1>文献在语义空间里的位置</h1>
       </div>
       <div class="map-tools">
+        <label class="field small">投影方法
+          <select id="method-select">
+            <option value="umap">UMAP（局部邻域）</option>
+            <option value="mds">经典 MDS（全局结构）</option>
+            <option value="pca">PCA（线性基准）</option>
+          </select>
+        </label>
         <label class="field small">着色
           <select id="color-mode">
             <option value="cluster">按分区（默认）</option>
             <option value="collection">按 Zotero 合集</option>
             <option value="year">按年份渐变</option>
             <option value="radius">按距离中心</option>
+            <option value="spread">按论文内部跨度</option>
+          </select>
+        </label>
+        <label class="field small">分区方式
+          <select id="cluster-mode">
+            <option value="kmeans" selected>K-means（强制分区）</option>
+            <option value="hdbscan">HDBSCAN（允许噪声）</option>
+            <option value="agglomerative">层次聚类</option>
           </select>
         </label>
         <label class="field small">分区数 k
           <select id="k-select"></select>
+        </label>
+        <label class="field small">尺度 n_neighbors
+          <select id="neighbors-select">
+            <option value="15">15（局部细）</option>
+            <option value="30" selected>30</option>
+            <option value="50">50（全局多）</option>
+          </select>
         </label>
         <button class="button ghost" id="reset-view">重置视图</button>
       </div>
@@ -45,19 +67,20 @@
     <div class="quality" id="quality">
       <div class="quality-main">
         <strong id="explained-share">—</strong>
-        <span>的前两维解释比例</span>
+        <span id="explained-label">的前两维解释比例</span>
       </div>
       <p class="quality-note" id="explained-note">正在计算…</p>
+      <div class="quality-metrics" id="quality-metrics"></div>
     </div>
 
     <div class="viewport" id="viewport">
       <canvas id="canvas" aria-label="文献语义散点图"></canvas>
       <div class="tooltip" id="tooltip" hidden></div>
       <div class="viewport-hint">滚轮缩放 · 拖动平移 · 悬停看标题 · 点击选中</div>
-      <div class="axes" aria-hidden="true"><span class="axis-x">MDS 维度 1 →</span><span class="axis-y">MDS 维度 2 →</span></div>
+      <div class="axes" aria-hidden="true"><span class="axis-x" id="axis-x">维度 1 →</span><span class="axis-y" id="axis-y">维度 2 →</span></div>
     </div>
 
-    <p class="caveat">二维投影必然失真：图上相邻的两篇在 1024 维空间里确实更接近，但图上很远的并不等于语义无关，簇的形状与密度也不能按面积读。判读分区时请以右侧代表标题为准。</p>
+    <p class="caveat">二维投影必然失真：图上的相邻<b>不保证</b>在原空间里也相邻——压缩会制造原空间里并不存在的近邻，反过来图上很远的两篇也可能原本很近。簇的形状与密度也不能按面积读。判断分区请以右侧代表标题与下方保真度指标为准。</p>
   </section>
 
   <aside class="panel side-panel">

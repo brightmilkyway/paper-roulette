@@ -615,16 +615,42 @@ def demo_map(gateway_items: list[dict]) -> dict:
 def demo_map_runner(config_path, payload):
     """`map_routes.register(..., runner=...)` 所需的 runner 签名。
 
-    真实 runner 返回的是 worker 的原始输出（points/stats/clusters），由
-    `merge_map` 再与文库条目对齐。本函数返回同样的原始形状。
+    真实 runner 只负责把向量读出来（keys + base64 float32 + spreads），
+    投影与聚类由应用进程里的 map_projection 完成。这个函数按同样的形状返回，
+    于是演示模式与真实模式走完全相同的下游代码路径。
     """
+    import base64
+
+    import numpy as np
+
     gateway = DemoGateway()
-    merged = demo_map(gateway.items())
-    stats = dict(merged["stats"])
-    stats.pop("library_total", None)
-    stats.pop("mapped", None)
-    stats.pop("missing", None)
-    return {"points": merged["points"], "stats": stats, "clusters": merged["clusters"]}
+    papers = gateway.items()
+    keys = [str(p["key"]) for p in papers]
+    count = max(1, len(keys))
+    dims = 96
+    rng = np.random.default_rng(20261204)
+    # Deterministic, loosely clustered vectors so the projection has structure.
+    centres = rng.normal(size=(7, dims))
+    labels = [_cluster_of(p) for p in papers]
+    vectors = np.asarray([
+        centres[label] + rng.normal(scale=0.35, size=dims) for label in labels
+    ], dtype=np.float32)
+    vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
+    spreads = np.asarray([0.15 + 0.05 * (i % 5) for i in range(count)], dtype=np.float32)
+
+    def encode(array):
+        return base64.b64encode(np.ascontiguousarray(array, dtype=np.float32).tobytes()).decode("ascii")
+
+    return {
+        "keys": keys,
+        "vectors": encode(vectors),
+        "spreads": encode(spreads.reshape(-1, 1)),
+        "dimensions": dims,
+        "stats": {"chunks": count * 4, "index_total": count * 4, "index_items": count,
+                  "unknown_group_rows": 0, "foreign_group_rows": 0, "missing_from_index": 0,
+                  "dimensions": dims, "seconds": 0.01},
+        "warnings": ["演示模式：向量由固定种子合成，不代表真实语义距离。"],
+    }
 
 
 # ---------------------------------------------------------------------------

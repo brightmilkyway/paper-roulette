@@ -29,6 +29,9 @@ function notice(message) {
 }
 
 function clusterColor(id) { return PALETTE[((id % PALETTE.length) + PALETTE.length) % PALETTE.length]; }
+// -1 is not a partition: it is everything the density clustering declined to
+// group. Calling it "分区 0" would read as a topic that happens to be huge.
+function clusterLabel(id) { return id < 0 ? '未归类（噪声）' : `分区 ${id + 1}`; }
 
 function hashColor(text) {
   let hash = 0;
@@ -95,7 +98,11 @@ function enrich(payload) {
 
 async function load(refresh) {
   const k = Number($('#k-select').value || state.settings.default_k || 8);
-  const query = new URLSearchParams({ k: String(k) });
+  const method = $('#method-select') ? $('#method-select').value : 'umap';
+  const clusterMode = $('#cluster-mode') ? $('#cluster-mode').value : 'kmeans';
+  const neighbors = $('#neighbors-select') ? Number($('#neighbors-select').value || 30) : 30;
+  const query = new URLSearchParams({ k: String(k), method, cluster_mode: clusterMode,
+                                     neighbors: String(neighbors) });
   if (refresh) query.set('refresh', 'true');
   const payload = await api('/api/map?' + query.toString());
   const settings = payload.settings || state.settings;
@@ -225,7 +232,7 @@ function fillFilters() {
   const years = [...new Set(state.points.map((p) => p.year).filter((y) => Number.isFinite(y)))].sort((a, b) => b - a);
   $('#filter-year').innerHTML = '<option value="">全部年份</option>' + years.map((y) => `<option value="${y}">${y}</option>`).join('');
   $('#filter-cluster').innerHTML = '<option value="">全部分区</option>' +
-    state.clusters.map((c) => `<option value="${c.id}">分区 ${c.id + 1}</option>`).join('');
+    state.clusters.map((c) => `<option value="${c.id}">${clusterLabel(c.id)}</option>`).join('');
 }
 
 function show(value) {
@@ -233,16 +240,60 @@ function show(value) {
   return '未知';
 }
 
+function metricRow(label, value, hint) {
+  const shown = Number.isFinite(value) ? value.toFixed(3) : '—';
+  return `<div class="metric"><span class="metric-name">${esc(label)}</span>` +
+    `<span class="metric-value">${esc(shown)}</span>` +
+    `<span class="metric-hint">${esc(hint)}</span></div>`;
+}
+
 function renderQuality() {
   const stats = state.stats || {};
-  const explained = Array.isArray(stats.explained) ? stats.explained : [];
-  const total = Number.isFinite(stats.explained_total) ? stats.explained_total : explained.reduce((a, b) => a + b, 0);
-  $('#explained-share').textContent = show(total);
-  const perAxis = explained.map((v, i) => `维度 ${i + 1} ${show(v)}`).join(' · ');
-  $('#explained-note').textContent =
-    `${perAxis}（占全部正特征值的比例）。图上有 ${stats.mapped ?? state.points.length} 篇，文库共 ${stats.library_total ?? '—'} 篇，` +
-    `${stats.items ?? state.points.length} 篇参与投影、${stats.chunks ?? '—'} 个文本块；${stats.missing ? stats.missing + ' 篇缺向量未上图。' : '全部条目都有坐标。'}`;
-  $('#scope-pill').textContent = `文库 ${stats.library_total ?? '—'} 篇 · 图上 ${stats.mapped ?? state.points.length} 篇 · k=${stats.k ?? '—'}`;
+  const metrics = stats.metrics || {};
+  const method = stats.method || 'umap';
+  const methodName = { umap: 'UMAP', mds: '经典 MDS', pca: 'PCA' }[method] || method;
+  const clusterName = { hdbscan: 'HDBSCAN', kmeans: 'K-means', agglomerative: '层次聚类' }[stats.cluster_mode]
+    || stats.cluster_mode || '—';
+
+  // The eigenvalue share is an auxiliary number; the fidelity metrics below are
+  // what actually says whether this picture can be trusted.
+  const trust = metrics.trustworthiness;
+  const headline = Number.isFinite(trust) ? trust.toFixed(3) : (show(stats.explained_total));
+  const headlineLabel = Number.isFinite(trust)
+    ? '的邻域保真度（trustworthiness@10）'
+    : '的正特征值份额（邻域保真度不可用）';
+  $('#explained-share').textContent = headline;
+  $('#explained-label').textContent = headlineLabel;
+
+  const scope = `图上有 ${stats.mapped ?? state.points.length} 篇，文库共 ${stats.library_total ?? '—'} 篇，` +
+    `${stats.items ?? state.points.length} 篇参与投影、${stats.chunks ?? '—'} 个文本块` +
+    `${stats.missing ? '，' + stats.missing + ' 篇缺向量未上图' : ''}。`;
+  const params = `投影 ${methodName}${method === 'umap' ? `（n_neighbors=${stats.neighbors ?? '—'}）` : ''}` +
+    ` · 分区 ${clusterName}${stats.cluster_mode === 'hdbscan' && stats.noise ? `（${stats.noise} 篇噪声）` : ''}`;
+  $('#explained-note').textContent = `${params}。${scope}`;
+
+  const recall = metrics.neighborhood_recall;
+  const rank = metrics.distance_rank_correlation;
+  const stability = metrics.stability || {};
+  $('#quality-metrics').innerHTML = [
+    metricRow('trustworthiness@10', trust, '越高表示投影越少制造原空间里不存在的近邻'),
+    metricRow('邻域召回', recall, '原空间的重要近邻有多少在图上仍然靠近'),
+    metricRow('距离秩相关', rank, '原空间与图上的距离排序一致程度（Spearman）'),
+    metricRow('稳定性', stability.checked ? stability.agreement : null,
+      '换随机种子后主要距离结构是否保持（1 为完全一致）'),
+  ].join('');
+
+  $('#scope-pill').textContent = `文库 ${stats.library_total ?? '—'} 篇 · 图上 ${stats.mapped ?? state.points.length} 篇 · ${methodName}`;
+
+  // The axis labels and the eyebrow describe whichever projection is on screen.
+  const eyebrow = { umap: 'UMAP ON COSINE GEOMETRY', mds: 'CLASSICAL MDS ON COSINE DISTANCE',
+                    pca: 'PCA ON L2-NORMALISED VECTORS' }[method];
+  const eyebrowNode = $('#method-eyebrow');
+  if (eyebrowNode) eyebrowNode.textContent = eyebrow || 'DIMENSIONALITY REDUCTION';
+  const axisTag = { umap: 'UMAP', mds: 'MDS', pca: 'PC' }[method] || '维度';
+  const axisX = $('#axis-x'), axisY = $('#axis-y');
+  if (axisX) axisX.textContent = method === 'pca' ? 'PC 1 →' : `${axisTag} 维度 1 →`;
+  if (axisY) axisY.textContent = method === 'pca' ? 'PC 2 →' : `${axisTag} 维度 2 →`;
   $('#timing').textContent = Number.isFinite(stats.seconds) ? `投影耗时 ${stats.seconds}s · 种子 ${stats.seed}` : '';
   const warnings = state.warnings || [];
   notice(warnings.length ? warnings.join(' ') : '');
@@ -259,12 +310,25 @@ function legendColors() {
     const [low, high] = yearRange();
     return [0, 0.5, 1].map((t) => ({ color: lerpColor('#d6e99d', '#2f4c38', t), name: t === 0 ? `早年 ${low}` : t === 1 ? `近年 ${high}` : '中间年份', size: '', sample: '' }));
   }
+  if (state.colorMode === 'spread') {
+    const values = state.points.map((p) => Number(p.spread)).filter((v) => Number.isFinite(v));
+    const [low, high] = values.length ? [Math.min(...values), Math.max(...values)] : [0, 1];
+    for (const point of state.points) {
+      const value = Number(point.spread);
+      point.color = lerpColor('#dbe7c2', '#7a4a3a', high > low ? (value - low) / (high - low) : 0.5);
+    }
+    return;
+  }
   if (state.colorMode === 'radius') {
     return [{ color: lerpColor('#dbe7c2', '#7a4a3a', 0), name: '靠近中心', size: '', sample: '离中心近＝与全库平均方向更接近' },
       { color: lerpColor('#dbe7c2', '#7a4a3a', 1), name: '远离中心', size: '', sample: '离中心远＝主题更偏、更独立' }];
   }
+  if (state.colorMode === 'spread') {
+    return [{ color: lerpColor('#dbe7c2', '#7a4a3a', 0), name: '主题集中', size: '', sample: '内部文本块彼此接近＝论文聚焦单一主题' },
+      { color: lerpColor('#dbe7c2', '#7a4a3a', 1), name: '跨主题', size: '', sample: '内部文本块彼此分散＝论文横跨多个主题' }];
+  }
   return state.clusters.map((cluster) => ({
-    color: clusterColor(cluster.id), name: `分区 ${cluster.id + 1}`, size: cluster.size,
+    color: clusterColor(cluster.id), name: clusterLabel(cluster.id), size: cluster.size,
     sample: (cluster.sample_titles || []).join(' · '),
   }));
 }
@@ -472,13 +536,18 @@ function bindControls() {
     notice('正在重新计算投影，全量读取索引约需十几秒…');
     try { await load(true); } catch (error) { notice(error.message); } finally { button.disabled = false; }
   };
-  $('#k-select').onchange = async (event) => {
-    const k = Number(event.target.value);
-    notice(`正在按 k=${k} 重新聚类…`);
+  const recompute = async (event) => {
+    const body = {
+      k: Number($('#k-select').value || 8),
+      method: $('#method-select').value,
+      cluster_mode: $('#cluster-mode').value,
+      neighbors: Number($('#neighbors-select').value || 30),
+    };
+    notice('正在重新计算投影与分区…');
     try {
       const payload = await api('/api/map/recluster', {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Paper-Token': state.token },
-        body: JSON.stringify({ k }),
+        body: JSON.stringify(body),
       });
       const settings = payload.settings || {};
       enrich(payload);
@@ -496,6 +565,10 @@ function bindControls() {
       await load(false).catch(() => {});
     }
   };
+  $('#k-select').onchange = recompute;
+  $('#method-select').onchange = recompute;
+  $('#cluster-mode').onchange = recompute;
+  $('#neighbors-select').onchange = recompute;
   $('#q').oninput = (event) => { state.query = event.target.value; applyFilters(); };
   $('#filter-collection').onchange = (event) => { state.collection = event.target.value; applyFilters(); };
   $('#filter-cluster').onchange = (event) => { state.cluster = event.target.value; applyFilters(); };
@@ -537,3 +610,6 @@ async function startup() {
 }
 
 startup();
+// Exposed so an end-to-end check can assert what the page actually computed,
+// instead of scraping rendered text and racing the recompute.
+window.__prState = state;

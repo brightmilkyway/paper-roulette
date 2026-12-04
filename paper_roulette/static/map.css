@@ -37,6 +37,11 @@ select,input[type=search],input[type=text]{border:1px solid #dce2d2;background:#
 .quality-main strong{font-family:var(--serif);font-size:26px;font-weight:500;color:var(--green)}
 .quality-main span{font-size:11px;color:#6f7d68;margin-left:6px}
 .quality-note{margin:0;font-size:11px;color:#7c8a72;flex:1 1 260px;min-width:200px}
+.quality-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-top:12px;width:100%}
+.metric{background:#f8faf4;border:1px solid #e3e8da;border-radius:6px;padding:9px 12px;display:flex;flex-direction:column;gap:2px}
+.metric-name{font-size:10px;letter-spacing:.6px;color:#7d8a72}
+.metric-value{font-size:19px;font-family:var(--serif);color:#33452f}
+.metric-hint{font-size:10px;line-height:1.55;color:#8d9883}
 .viewport{position:relative;flex:1 1 auto;min-height:280px;border:1px solid #e6eadd;border-radius:9px;background:linear-gradient(#fdfdfb,#f6f7f1);overflow:hidden;cursor:grab}
 .viewport.dragging{cursor:grabbing}
 .viewport canvas{display:block;width:100%;height:100%;touch-action:none}
