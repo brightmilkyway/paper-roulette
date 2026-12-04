@@ -363,6 +363,42 @@ def _retrieve_for_dimension(cards: list[dict], evidence_by_key: dict, dimension:
     return slices
 
 
+def _verify_in_source(citation: dict, evidence_by_key: dict) -> dict | None:
+    """Check a retrieved quote against the page it claims to come from.
+
+    The single-paper stage verified its quotes against the text it was given.
+    A quote retrieved during synthesis needs the same check, against the
+    original evidence rather than against a card.
+    """
+    if not isinstance(citation, dict):
+        return None
+    key = str(citation.get('key') or '')
+    quote = _norm(str(citation.get('quote') or ''))
+    source = citation.get('source')
+    page = citation.get('page')
+    evidence = evidence_by_key.get(key)
+    if not isinstance(evidence, dict):
+        return None
+    if source == 'pdf':
+        if not isinstance(page, int) or isinstance(page, bool) or page < 1:
+            return None
+        for segment in evidence.get('pages') or []:
+            if not isinstance(segment, dict) or segment.get('page') != page:
+                continue
+            text = _norm(str(segment.get('text') or ''))
+            if quote and quote in text:
+                return {'key': key, 'page': page, 'quote': quote, 'source': 'pdf', 'verified': True}
+            return None
+        return None
+    if source == 'abstract':
+        if page is not None:
+            return None
+        abstract = _norm(str(evidence.get('abstract') or ''))
+        if quote and quote in abstract:
+            return {'key': key, 'page': None, 'quote': quote, 'source': 'abstract', 'verified': True}
+    return None
+
+
 def _portrait_from_ledger(card: dict) -> dict | None:
     """Turn an evidence ledger into the research-design portrait the comparison
     stage reasons over.
@@ -626,7 +662,8 @@ class Analyzer:
         return self._safe({'provider': self._settings.provider, 'model': self._settings.model,
                            'base_url': self._settings.base_url, 'usage': usage, 'requests': requests})
 
-    def _call(self, stage: str, data: dict, task: str, requests: list[dict], *, max_tokens: int = 16000) -> dict:
+    def _call(self, stage: str, data: dict, task: str, requests: list[dict], *, max_tokens: int = 16000,
+              reasoning: str = 'off') -> dict:
         if self._settings.problem:
             raise AnalysisError(self._settings.problem)
         messages = [{'role': 'system', 'content': _SYSTEM + '\n' + task},
@@ -635,6 +672,14 @@ class Analyzer:
             raise AnalysisError('分析请求超过字符预算，未发送。')
         payload = {'model': self._settings.model, 'messages': messages, 'stream': False,
                    'response_format': {'type': 'json_object'}, 'temperature': 0.2, 'max_tokens': max_tokens}
+        if reasoning == 'off':
+            # Some gateways spend nearly the whole output budget on hidden
+            # reasoning, leaving the answer truncated and unusable. For the
+            # extraction and verification stages the reasoning buys nothing —
+            # they copy and check, they do not judge — so it is turned off
+            # where the gateway honours it. A gateway that rejects the field
+            # answers with an error, which is retried without it.
+            payload['thinking'] = {'type': 'disabled'}
         timeout = httpx.Timeout(90.0, connect=10.0, write=30.0, pool=10.0)
         own_client = self._client is None
         client = self._client
@@ -652,7 +697,7 @@ class Analyzer:
                                      'error': 'client_initialization_failed', 'sent': False,
                                      'elapsed_ms': round((time.monotonic() - started) * 1000)})
                     raise AnalysisError('AI HTTP 客户端初始化失败；请检查显式代理设置。本次未发送请求。') from None
-            for attempt in range(2):
+            for attempt in range(3):
                 entry = {'stage': stage, 'attempt': attempt + 1, 'request': self._safe(copy.deepcopy(payload))}
                 requests.append(entry)
                 started = time.monotonic()
@@ -666,6 +711,12 @@ class Analyzer:
                             entry['error'] = 'HTTP ' + str(response.status_code)
                             if response.status_code in (500, 502, 503, 504) and attempt == 0:
                                 time.sleep(0.25)
+                                continue
+                            if 'thinking' in payload and response.status_code in (400, 422):
+                                # The gateway does not know this field. Drop it
+                                # and try again rather than failing the stage.
+                                entry['error'] = 'thinking_unsupported'
+                                payload.pop('thinking', None)
                                 continue
                             raise AnalysisError('AI 服务返回 HTTP ' + str(response.status_code) + '；本次调用已停止。')
                         content = bytearray()
@@ -1124,12 +1175,36 @@ class Analyzer:
         allowed = _pool(cards)
         source_keys = list(dict.fromkeys(str(key) for c in cards for key in c.get('source_keys', [])))
         warnings = [w for c in cards for w in _strings(c.get('warnings'))]
+
+        # Quotes retrieved from the source text during this run join the pool
+        # of verifiable citations. They are the same kind of thing as the ones
+        # single-paper analysis quoted — a verbatim span of a page — and
+        # excluding them would mean the dimension-specific retrieval could
+        # never support a claim, which is the opposite of what it is for.
+        # Each one is still checked against the page it names.
+        retrieved_pool: dict[tuple, dict] = {}
         warnings.append('比较基于已分析卡片的有限证据摘录；完整逐篇卡片保留供速览。')
 
         def verify(citation):
             """Citations may only come from the original cards, never from
-            intermediate model prose."""
-            return allowed.get(_identity(citation))
+            intermediate model prose. A citation retrieved from the source
+            text during this run is accepted when it checks out against that
+            page."""
+            if not isinstance(citation, dict):
+                return None
+            checked = allowed.get(_identity(citation))
+            if checked is not None:
+                return checked
+            identity = _identity(citation)
+            checked = retrieved_pool.get(identity)
+            if checked is not None:
+                return checked
+            if evidence_by_key is not None:
+                checked = _verify_in_source(citation, evidence_by_key)
+                if checked is not None:
+                    retrieved_pool[identity] = checked
+                    return checked
+            return None
 
         # --- S0: local research-design portrait (no model call) ----------------
         # Prefer the evidence ledger: it keeps a field's provenance, so the

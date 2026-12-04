@@ -354,11 +354,21 @@ _SENTENCE_SPLIT = re.compile(r'(?<=[.!?。！？;；])\s+|\n+')
 
 
 def _sentences(segment: dict) -> list[dict]:
-    """Split one segment into usable quote-sized sentences."""
+    """Split one segment into usable quote-sized sentences.
+
+    Table rows are filtered out. A PDF page that contains a table arrives as
+    run-together cell fragments ("表 2 A 组与 B 组文本识别正确率比较|≥ 0.75 的
+    策略项命名"), and quoting one of those as the paper's research question
+    is worse than having no quote at all: it looks like evidence and is not.
+    A fragment with no verb and no sentence punctuation is a table cell, not a
+    sentence.
+    """
     out = []
     for index, raw in enumerate(_SENTENCE_SPLIT.split(segment['text'])):
         text = raw.strip()
         if len(text) < 12:
+            continue
+        if _looks_like_table_fragment(text):
             continue
         if len(text) > 480:
             cut = text[:480]
@@ -367,6 +377,22 @@ def _sentences(segment: dict) -> list[dict]:
         out.append({'source': segment['source'], 'page': segment['page'],
                     'quote': text, 'index': index})
     return out
+
+
+def _looks_like_table_fragment(text: str) -> bool:
+    """True when the text looks like table cells rather than a sentence.
+
+    The signals are deliberately conservative, because dropping a real
+    sentence is the worse error. A pipe separator is the reliable one: PDF
+    table text arrives with cell boundaries as pipes, and prose almost never
+    contains them. The caption test then catches "表 2 …" headers, which may
+    not contain pipes at all.
+    """
+    if '|' in text:
+        return True
+    if re.match(r'^\s*(表|图|Table|Figure)\s*\d+', text) and len(text) < 120:
+        return True
+    return False
 
 
 def _candidates(evidence: dict) -> list[dict]:

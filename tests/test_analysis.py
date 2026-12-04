@@ -191,15 +191,46 @@ def test_nonretryable_http_status_does_not_loop_or_leak(settings, status):
 
     with pytest.raises(AnalysisError) as caught:
         analyzer(handler).analyze(paper(), evidence())
-    assert len(calls) == 1
+    # A 400 may be retried once, but only to drop the optional `thinking`
+    # field; it must never become a retry loop.
+    assert len(calls) <= 2
     assert str(status) in str(caught.value)
     assert 'test-secret-value' not in str(caught.value)
     assert 'test-secret-value' not in json.dumps(caught.value.audit)
-    assert len(caught.value.audit['requests']) == 1
+    assert len(caught.value.audit['requests']) == len(calls)
+
+
+def test_thinking_field_is_dropped_when_the_gateway_rejects_it(settings):
+    """Some gateways spend the whole output budget on hidden reasoning and
+    leave the answer truncated. The request asks for reasoning to be off; a
+    gateway that does not know the field must not fail the stage."""
+    calls = []
+
+    def handler(request):
+        payload = json.loads(request.content)
+        calls.append(payload)
+        if 'thinking' in payload:
+            return httpx.Response(400, json={'error': 'unknown field thinking'})
+        # The first stage extracts claims; the second summarises them.
+        if any('摘取' in str(m.get('content', '')) for m in payload.get('messages', [])):
+            return response({'claims': [{'text': 'a claim', 'kind': 'source', 'evidence': []}]})
+        return response({'sections': [{'heading': h, 'claims': [{'text': 'a claim', 'kind': 'source',
+                                                                  'evidence': []}]}
+                                     for h in PAPER_HEADINGS]})
+
+    result = analyzer(handler).analyze(paper(), evidence())
+    # Every stage retries once to drop the field; what matters is that the
+    # field is only ever present on the first attempt of each stage.
+    assert len(calls) >= 2
+    for index, payload in enumerate(calls):
+        if index % 2 == 0:
+            assert 'thinking' in payload, 'the first attempt should carry the field'
+        else:
+            assert 'thinking' not in payload, 'the retry should have dropped it'
+    assert result['sections']
 
 
 def test_transient_status_retries_once_then_succeeds(settings, monkeypatch):
-    monkeypatch.setattr('paper_roulette.analysis.time.sleep', lambda seconds: None)
     calls = []
 
     def handler(request):

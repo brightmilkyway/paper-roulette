@@ -185,3 +185,77 @@ def test_synthesis_works_without_the_evidence_parameter(settings):
     retrieval = result.get('retrieval') or {}
     assert retrieval.get('from_source') == 0
     assert retrieval.get('dimensions') == 1
+
+
+def test_a_quote_retrieved_from_the_source_can_support_a_claim(settings):
+    """A quote that came back from the page must be usable, not thrown away.
+
+    The retrieval returns verbatim spans of the source. If they could not be
+    cited, the dimension-specific retrieval could never support anything.
+    """
+    quote = 'Operationalisation: participants completed a diary study over six weeks.'
+    cards = [card_with('AAAA0001', [
+        claim('a claim', 'AAAA0001', 1, 'a quoted sentence from the source')])]
+    evidence = {'AAAA0001': evidence_for('AAAA0001', [
+        (1, 'a quoted sentence from the source'),
+        (7, quote)])}
+
+    def handler(request):
+        payload = json.loads(request.content)
+        data = json.loads(payload['messages'][1]['content'])
+        if 'dimension' in data:
+            # Cite the retrieved quote, with its real physical page.
+            return response({
+                'cells': [{'key': 'AAAA0001', 'value': 'diary study', 'status': 'grounded',
+                           'evidence': [{'key': 'AAAA0001', 'page': 7, 'quote': quote, 'source': 'pdf'}]}],
+                'contrasts': [],
+                'dimension_verdict': ''})
+        if 'contrasts' in data and 'papers' in data:
+            return response({'argument': '', 'analytical_themes': [], 'gaps': [], 'unresolved': []})
+        if 'contrasts' in data:
+            return response({'verdicts': []})
+        return response({'dimensions': [{'name': 'operationalisation',
+                                        'definition': 'how constructs become measurable',
+                                        'specificity': 5}], 'coverage_note': ''})
+
+    result = analyzer(handler).synthesize(cards, question='q', evidence_by_key=evidence)
+    cells = (result.get('matrix') or {}).get('cells') or []
+    assert cells, result.get('matrix')
+    cell = cells[0]
+    assert cell['status'] == 'grounded'
+    assert cell['evidence'], 'the retrieved quote was rejected'
+    assert cell['evidence'][0]['quote'] == quote
+    assert cell['evidence'][0]['page'] == 7
+
+
+def test_a_quote_that_is_not_in_the_source_is_still_rejected(settings):
+    """Verification against the page, not against the model's good intentions."""
+    cards = [card_with('AAAA0001', [
+        claim('a claim', 'AAAA0001', 1, 'a quoted sentence from the source')])]
+    evidence = {'AAAA0001': evidence_for('AAAA0001', [
+        (1, 'a quoted sentence from the source'),
+        (7, 'participants completed a diary study over six weeks.')])}
+
+    def handler(request):
+        payload = json.loads(request.content)
+        data = json.loads(payload['messages'][1]['content'])
+        if 'dimension' in data:
+            return response({
+                'cells': [{'key': 'AAAA0001', 'value': 'x', 'status': 'grounded',
+                           'evidence': [{'key': 'AAAA0001', 'page': 7,
+                                         'quote': 'the sample was 1200 participants',
+                                         'source': 'pdf'}]}],
+                'contrasts': [], 'dimension_verdict': ''})
+        if 'contrasts' in data and 'papers' in data:
+            return response({'argument': '', 'analytical_themes': [], 'gaps': [], 'unresolved': []})
+        if 'contrasts' in data:
+            return response({'verdicts': []})
+        return response({'dimensions': [{'name': 'operationalisation',
+                                        'definition': 'how constructs become measurable',
+                                        'specificity': 5}], 'coverage_note': ''})
+
+    result = analyzer(handler).synthesize(cards, question='q', evidence_by_key=evidence)
+    cells = (result.get('matrix') or {}).get('cells') or []
+    assert cells
+    assert cells[0]['evidence'] == [], 'a quote absent from the source was accepted'
+    assert cells[0]['status'] == 'no_evidence'
