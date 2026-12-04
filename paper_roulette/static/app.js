@@ -14,7 +14,7 @@ function bindCards(root=document){$$('[data-open]',root).forEach(b=>b.onclick=ac
 function addBasket(p){state.basket.set(p.key,p);$('#basket-count').textContent=state.basket.size;notice(`已加入速刷集合，共 ${state.basket.size} 篇。`)}
 async function loadLibrary(refresh=false){const [lib,cols]=await Promise.all([api('/library?limit=2000'+(refresh?'&refresh=true':'')),api('/collections')]);state.papers=lib.items;state.collections=cols.collections;return lib}
 function changePage(page){state.page=page;$$('nav a').forEach(a=>a.classList.toggle('active',a.dataset.page===page));const names={discovery:'发现',explorer:'论文探索',batch:'批量速刷',discoveries:'我的发现',journals:'期刊动态'};$('#breadcrumb').textContent='探索空间 / '+(names[page]||'发现');}
-async function route(){const page=(location.hash||'#discovery').slice(1).split('/')[0];changePage(page);notice('');if(page==='explorer')return renderExplorer();if(page==='batch')return renderBatch();if(page==='discoveries')return renderDiscoveries();if(page==='journals')return renderJournals();return renderDiscovery()}
+async function route(){const page=(location.hash||'#discovery').slice(1).split('/')[0];changePage(page);notice('');if(page==='explorer')return renderExplorer();if(page==='batch')return renderBatch();if(page==='discoveries')return renderDiscoveries();if(page==='bridges')return renderBridges();if(page==='journals')return renderJournals();return renderDiscovery()}
 async function renderDiscovery(){$('#content').replaceChildren($('#discovery-template').content.cloneNode(true));$('#today').textContent=new Intl.DateTimeFormat('zh-CN',{month:'long',day:'numeric',weekday:'long'}).format(new Date());$('#library-total').textContent=state.papers.length;$$('[data-mode]').forEach(b=>b.onclick=()=>{state.mode=b.dataset.mode;$$('[data-mode]').forEach(x=>x.classList.toggle('active',x===b));renderMode()});renderMode();bindIndexCard();$('#draw').onclick=action(drawPaper);const discoveries=await api('/discoveries');const keys=[...new Set(discoveries.history.filter(h=>h.kind==='draw').map(h=>h.paper_key))].slice(0,3);const papers=keys.map(k=>state.papers.find(p=>p.key===k)).filter(Boolean);$('#recent-papers').innerHTML=papers.length?papers.map(card).join(''):empty('还没有偶遇记录。抽一篇论文，让探索开始。');bindCards($('#recent-papers'));}
 async function loadIndexInfo(){const info=$('#index-info');if(!info)return;try{const s=await api('/index/status');if(!s.available){info.textContent='索引状态不可用：'+(s.error||'未知原因');return}const parts=[(s.documents||'?')+' 个文本块','模型 '+(s.model||'?')];if(s.last_update)parts.push('上次更新 '+String(s.last_update).slice(0,19).replace('T',' '));if(s.running)parts.push('有更新正在进行');info.innerHTML=esc(parts.join(' · '))+'<br><span class="coverage">新入库的文献需更新索引后才能被语义检索召回；更新只处理新增与变更的条目。</span>'}catch(e){info.textContent='读取索引状态失败：'+e.message}}
 function bindIndexCard(){loadIndexInfo();const run=async force=>{if(!confirm(force?'整库重建会重新嵌入全部条目，非常慢（可能 20 分钟以上）并消耗嵌入额度。确定继续？':'将更新语义索引（只处理新增与变更的条目）。确定继续？'))return;const r=await api('/index/update',{confirm:true,force});notice('索引更新已开始，进度显示在卡片里。');watchJob(r.job_id,'#index-info','#index-info')};const u=$('#index-update'),b=$('#index-rebuild');if(u)u.onclick=action(()=>run(false));if(b)b.onclick=action(()=>run(true))}
@@ -110,3 +110,106 @@ $('#subscribe').onclick=action(async()=>{await api('/subscriptions',{name:$('#jo
 window.addEventListener('hashchange',()=>route().catch(e=>notice(e.message,true)));
 $('#connection').onclick=action(async()=>{$('#status-content').textContent='正在检查…';$('#status-dialog').showModal();const status=await api('/status');$('#status-content').textContent=JSON.stringify(status,null,2)});$('#close-status').onclick=()=>$('#status-dialog').close();$('#refresh-library').onclick=action(async()=>{await loadLibrary(true);notice('文献库已刷新。');await route()});
 (async()=>{try{const bootstrap=await api('/bootstrap');state.token=bootstrap.token;state.ai=bootstrap.ai;$('#content').innerHTML='<p class="loading"><span class="spinner"></span>连接 Zotero，读取文献与合集…</p>';await loadLibrary();await route()}catch(error){notice(error.message,true);$('#content').innerHTML=empty('无法读取文献库。点击左下角「查看连接状态」，修复后刷新页面。')}})();
+
+/* ---------------------------------------------------------------- bridge lab */
+
+const BRIDGE_VERDICTS=[['structural_correspondence','结构对应'],['functional_analogy','功能类比'],
+  ['surface_only','表面相似但不可直接迁移'],['insufficient_evidence','缺少证据'],
+  ['counterexample_found','已发现反例，不建议迁移']];
+const BRIDGE_TRANSFORMS=[['unchanged','保持不变'],['concept_substituted','概念替换'],
+  ['scale_shifted','尺度转换'],['relations_added_or_removed','增加或删除关系'],
+  ['needs_redefinition','需要重新定义'],['not_transferable','无法迁移']];
+const BRIDGE_STATUS=[['pending','待验证'],['supported','已验证'],['refuted','已否定']];
+const BRIDGE_SLOTS=[['input','输入'],['agent','主体'],['process','处理过程'],['state','中间状态'],
+  ['constraint','约束'],['output','输出'],['feedback','反馈']];
+
+function bridgePaperChips(keys,titles){
+  return keys.map((key,index)=>`<span class="chip">${esc((titles&&titles[key])||key)}${titles&&titles[key]?'':` · ${esc(key)}`}</span>`).join('');
+}
+
+async function renderBridges(){
+  $('#content').innerHTML=intro('BRIDGE LAB','把一个方法，带到另一个问题上',
+    '跨学科探索真正的产出不是「找到一篇远方的论文」，而是一句可被检验的话：某个方法也许可以用在另一个问题上，因为……这里记下这类假设，双方证据与判定都在这里，被否定也保留。')
+    +`<section class="box"><h2>写下一条跨界假设</h2>
+      <div class="fields-row"><label class="field">标题<input id="bridge-title" type="text" placeholder="例如：从叙事学的「视角」到计算文学的「叙述结构」"></label>
+      <label class="field">假设陈述<textarea id="bridge-hypothesis" rows="3" placeholder="A 的什么方法，也许可以用在 B 的什么问题上，因为……"></textarea></label></div>
+      <div class="fields-row"><label class="field">源领域<input id="bridge-source-domain" type="text" placeholder="例如：认知诗学 / 叙事学"></label>
+      <label class="field">目标领域<input id="bridge-target-domain" type="text" placeholder="例如：计算文学 / 大模型文本分析"></label></div>
+      <div class="fields-row"><label class="field">源领域文献（每行一个 Zotero key 或标题）<textarea id="bridge-source-keys" rows="2" placeholder="ABCD1234"></textarea></label>
+      <label class="field">目标领域文献（每行一个 Zotero key 或标题）<textarea id="bridge-target-keys" rows="2" placeholder="EFGH5678"></textarea></label></div>
+      <div class="fields-row"><label class="field small">状态<select id="bridge-status">${BRIDGE_STATUS.map(s=>`<option value="${s[0]}">${s[1]}</option>`).join('')}</select></label>
+      <label class="field">备注<input id="bridge-notes" type="text" placeholder="为什么想到这条假设？"></label></div>
+      <h3>结构对应</h3>
+      <p class="helper">先「拉平」再映射：把源领域的做法拆成输入、主体、处理过程、中间状态、约束、输出、反馈这些不依赖原学科术语的结构，再看它对应目标领域的哪一部分。每一格都要写明判定与变换——迁移究竟改变了什么。</p>
+      <div id="bridge-mappings"></div>
+      <button id="bridge-add-mapping" class="secondary">＋ 加一条对应</button>
+      <p class="helper"><button id="bridge-save" class="primary">保存这条假设</button></p>
+      <div id="bridge-form-warnings"></div></section>
+      <section id="bridge-list"></section>`;
+
+  const mappingRow=(index)=>`<div class="bridge-mapping" data-index="${index}">
+    <div class="fields-row"><label class="field small">源结构<select data-field="source_slot">${BRIDGE_SLOTS.map(s=>`<option value="${s[0]}">${s[1]}</option>`).join('')}</select></label>
+    <label class="field small">目标结构<select data-field="target_slot">${BRIDGE_SLOTS.map(s=>`<option value="${s[0]}">${s[1]}</option>`).join('')}</select></label>
+    <label class="field small">判定<select data-field="verdict">${BRIDGE_VERDICTS.map(s=>`<option value="${s[0]}">${s[1]}</option>`).join('')}</select></label>
+    <label class="field small">变换<select data-field="transformation">${BRIDGE_TRANSFORMS.map(s=>`<option value="${s[0]}">${s[1]}</option>`).join('')}</select></label></div>
+    <label class="field small">理由<textarea data-field="rationale" rows="2" placeholder="为什么能这样对应？依据是什么？"></textarea></label></div>`;
+
+  let mappingCount=0;
+  const addMapping=()=>{$('#bridge-mappings').insertAdjacentHTML('beforeend',mappingRow(mappingCount++));};
+  addMapping();
+  $('#bridge-add-mapping').onclick=addMapping;
+
+  $('#bridge-save').onclick=action(async()=>{
+    const warnings=$('#bridge-form-warnings');
+    warnings.innerHTML='';
+    const readKeys=(selector)=>$(selector).value.split(/[\n,，]+/).map(s=>s.trim()).filter(Boolean);
+    const mappings=$$('#bridge-mappings .bridge-mapping').map(row=>{
+      const get=(name)=>row.querySelector(`[data-field="${name}"]`).value;
+      return {source_slot:get('source_slot'),target_slot:get('target_slot'),verdict:get('verdict'),
+              transformation:get('transformation'),rationale:row.querySelector('[data-field="rationale"]').value};
+    });
+    try{
+      const saved=await api('/bridges',{method:'POST',
+        body:JSON.stringify({title:$('#bridge-title').value,hypothesis:$('#bridge-hypothesis').value,
+          source_domain:$('#bridge-source-domain').value,target_domain:$('#bridge-target-domain').value,
+          source_keys:readKeys('#bridge-source-keys'),target_keys:readKeys('#bridge-target-keys'),
+          mappings,status:$('#bridge-status').value,notes:$('#bridge-notes').value})});
+      notice('已保存：'+saved.title);
+      await loadBridges();
+    }catch(error){warnings.innerHTML=`<p class="report-warning">${esc(error.message)}</p>`;}
+  });
+
+  await loadBridges();
+}
+
+async function loadBridges(){
+  const data=await api('/bridges');
+  const rows=data.bridges||[];
+  $('#bridge-list').innerHTML=rows.length?`<section class="box"><h2>已记录的假设</h2>${rows.map(b=>{
+    const verdictBits=Object.entries(b.verdicts||{}).map(([k,n])=>{
+      const label=(BRIDGE_VERDICTS.find(v=>v[0]===k)||[k,k])[1];
+      return `${label}×${n}`;
+    }).join(' · ');
+    return `<article class="bridge-card" data-id="${esc(b.id)}">
+      <div class="report-heading"><h3>${esc(b.title)}</h3><span class="tiny-tag">${esc(b.status_label||b.status)}</span></div>
+      <p class="bridge-hypothesis">${esc(b.hypothesis)}</p>
+      <p class="helper">源：${esc(b.source_domain||'未指明')}（${b.source_count} 篇） → 目标：${esc(b.target_domain||'未指明')}（${b.target_count} 篇） · ${b.mapping_count} 条对应${verdictBits?' · '+esc(verdictBits):''}</p>
+      <p class="helper">${esc((b.source_titles||[]).filter(Boolean).join(' · '))}</p>
+      <p class="helper">${esc((b.target_titles||[]).filter(Boolean).join(' · '))}</p>
+      <p class="heading-actions"><button class="secondary" data-bridge-review="${esc(b.id)}">交给批量速刷检验</button>
+      <button class="text-button" data-bridge-delete="${esc(b.id)}">删除</button></p></article>`;
+  }).join('')}</section>`:empty('还没有跨界假设。从上面写一条开始。');
+  $$('[data-bridge-delete]').forEach(button=>button.onclick=action(async()=>{
+    if(!confirm('删除这条跨界假设？'))return;
+    await api('/bridges/'+button.dataset.bridgeDelete,{method:'DELETE'});
+    await loadBridges();
+  }));
+  $$('[data-bridge-review]').forEach(button=>button.onclick=action(async()=>{
+    if(!confirm('这会把这条假设的双方文献送进批量速刷，并向 AI 服务发送原文与引文。继续？'))return;
+    const value=await api('/bridges/'+button.dataset.bridgeReview+'/review',{method:'POST',body:JSON.stringify({allow_cloud:true})});
+    notice('已提交检验任务，正在后台运行。');
+    location.hash='#batch';
+    const jobId=value.job_id;
+    if(jobId)window.__bridgeJob=jobId;
+  }));
+}

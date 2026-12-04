@@ -125,16 +125,37 @@ def project_pca(matrix: np.ndarray, dimensions: int = 2) -> tuple[np.ndarray, li
     return _normalize(np.asarray(coordinates, dtype=np.float64)), explained
 
 
-def project_umap(matrix: np.ndarray, neighbors: int = DEFAULT_NEIGHBORS,
-                 min_dist: float = 0.1, dimensions: int = 2) -> tuple[np.ndarray, list[float], list[str]]:
-    """UMAP on the existing vectors. Returns coordinates, explained (empty), warnings.
+def _reduce_for_umap(matrix: np.ndarray, warnings: list[str] | None = None) -> np.ndarray:
+    """The PCA pre-reduction, in one place so the projection and the stability
+    check cannot drift apart.
 
-    On 1024-dimensional vectors the nearest-neighbour search dominates the
-    runtime, so the vectors are first reduced with PCA to a dimension where
-    neighbourhood search is cheap. That pre-reduction is a standard UMAP
-    practice and does not change what the projection is of: the same items,
-    the same embedding model, the same cosine geometry.
+    This IS an approximation: it is a lossy step on the way in, so the geometry
+    UMAP works from is not exactly the original cosine geometry. It is done
+    because nearest-neighbour search in 1024 dimensions dominates the runtime.
+    The fidelity metrics are computed against the full original distance
+    matrix, so the reported numbers describe the end-to-end error including
+    this step, but the step itself is a real approximation and is labelled as
+    one rather than described as a free speed-up.
     """
+    data = matrix.astype(np.float32)
+    if data.shape[1] <= 128:
+        return data
+    try:
+        from sklearn.decomposition import PCA
+        components = int(min(64, max(16, data.shape[0] // 8)))
+        reduced = PCA(n_components=components, random_state=SEED).fit_transform(data).astype(np.float32)
+        if warnings is not None:
+            warnings.append(f'UMAP 前先用 PCA 把 {data.shape[1]} 维降到 {components} 维以加快近邻搜索；'
+                            '这一步是有损近似，保真度指标已把它的影响计入。')
+        return reduced
+    except Exception:
+        return data
+
+
+def project_umap(matrix: np.ndarray, neighbors: int = DEFAULT_NEIGHBORS,
+                 min_dist: float = 0.1, dimensions: int = 2,
+                 seed: int = SEED) -> tuple[np.ndarray, list[float], list[str]]:
+    """UMAP on the existing vectors. Returns coordinates, explained (empty), warnings."""
     warnings: list[str] = []
     try:
         import umap  # type: ignore
@@ -147,22 +168,14 @@ def project_umap(matrix: np.ndarray, neighbors: int = DEFAULT_NEIGHBORS,
         warnings.append('条目太少，UMAP 结果不稳定，已退回经典 MDS。')
         coordinates, explained = project_mds(cosine_distance_matrix(matrix), dimensions)
         return coordinates, explained, warnings
-    data = matrix.astype(np.float32)
-    reduced = data
-    if data.shape[1] > 128:
-        try:
-            from sklearn.decomposition import PCA
-            components = int(min(64, max(16, data.shape[0] // 8)))
-            reduced = PCA(n_components=components, random_state=SEED).fit_transform(data).astype(np.float32)
-        except Exception:
-            reduced = data
+    reduced = _reduce_for_umap(matrix, warnings)
     try:
         reducer = umap.UMAP(
             n_components=dimensions,
             n_neighbors=int(max(2, min(neighbors, n - 1))),
             min_dist=float(min_dist),
             metric='cosine',
-            random_state=SEED,
+            random_state=int(seed),
             init='spectral',
         )
         coordinates = reducer.fit_transform(reduced)
@@ -211,6 +224,93 @@ def cluster_kmeans(matrix: np.ndarray, k: int, seed: int = SEED) -> np.ndarray:
             break
         labels = new_labels
     return labels
+
+
+def density_diagnostics(matrix: np.ndarray, labels: np.ndarray, noise: int) -> dict:
+    """What the clustering actually found, and what the geometry says about why.
+
+    A cluster count alone cannot tell "this library has no dense regions" from
+    "the parameters were wrong". These are the numbers that can:
+
+    - how much of the library was left unclustered,
+    - how big the real clusters are next to the unclustered mass,
+    - how spread out the pairwise distances are at all. A near-uniform cloud
+      has a small coefficient of variation: distances cluster tightly around
+      one value, which is exactly what leaves density clustering nothing to
+      separate on.
+    """
+    n = int(matrix.shape[0])
+    sizes = sorted((int((labels == value).sum()) for value in sorted(set(labels.tolist())) if value != -1),
+                   reverse=True)
+    distance = cosine_distance_matrix(matrix)
+    upper = np.triu_indices(n, k=1)
+    pairwise = distance[upper] if n > 1 else np.asarray([0.0])
+    mean = float(pairwise.mean()) if pairwise.size else 0.0
+    std = float(pairwise.std()) if pairwise.size else 0.0
+    return {
+        'items': n,
+        'noise': int(noise),
+        'noise_ratio': round(noise / n, 4) if n else 0.0,
+        'clusters': len(sizes),
+        'cluster_sizes': sizes[:12],
+        'largest_cluster': sizes[0] if sizes else 0,
+        'largest_cluster_share': round(sizes[0] / n, 4) if sizes and n else 0.0,
+        'distance_mean': round(mean, 4),
+        'distance_std': round(std, 4),
+        # A near-uniform embedding has a low coefficient of variation: all
+        # pairwise distances look alike, so there is no density gradient.
+        'distance_cv': round(std / mean, 4) if mean > 0 else None,
+    }
+
+
+def density_verdict(diagnostics: dict) -> list[str]:
+    """Turn the diagnostics into what the reader needs to know, without
+    asserting anything the numbers do not support."""
+    notes: list[str] = []
+    n = diagnostics.get('items') or 0
+    if not n:
+        return notes
+    ratio = diagnostics.get('noise_ratio') or 0.0
+    clusters = diagnostics.get('clusters') or 0
+    cv = diagnostics.get('distance_cv')
+    if clusters == 0:
+        notes.append(f'HDBSCAN 一个密集簇也没有找到：{n} 篇全部未归类。')
+    elif ratio >= 0.5:
+        notes.append(f'HDBSCAN 只找到 {clusters} 个簇，{int(ratio * 100)}% 的文献（{diagnostics.get("noise")} 篇）未归类，'
+                     f'最大的簇也只占 {int((diagnostics.get("largest_cluster_share") or 0) * 100)}%。')
+    if cv is not None and cv < 0.5:
+        notes.append(f'本库两两余弦距离的均值 {diagnostics.get("distance_mean")}、标准差 {diagnostics.get("distance_std")}'
+                     f'（变异系数 {cv}）：距离分布相当集中，说明嵌入在几何上接近均匀，'
+                     '缺乏可分离的密度梯度——这是密度聚类在这里失效的原因。')
+    elif cv is not None:
+        notes.append(f'本库两两余弦距离的变异系数为 {cv}，距离分布本身是有梯度的，'
+                     '因此未归类比例偏高更可能来自聚类参数而非数据。')
+    if notes:
+        notes.append('密度聚类的结果反映的是嵌入几何，不等于学科意义上的主题划分；'
+                     '需要稳定划分时可改用 K-means，但同样不要把它当成天然的主题。')
+    return notes
+
+
+def centroid_distances(matrix: np.ndarray) -> np.ndarray:
+    """Cosine distance from each item to the library's mean direction.
+
+    This is what "离中心多远" should mean on the page. Computing it from the
+    two-dimensional coordinates instead would measure distance from the centre
+    of the picture, which is a different quantity and moves when the projection
+    changes — the same paper could be "central" under UMAP and peripheral under
+    PCA for reasons that have nothing to do with the library.
+    """
+    data = matrix.astype(np.float64)
+    norms = np.linalg.norm(data, axis=1, keepdims=True)
+    if not np.isfinite(norms).all() or (norms <= 0).any():
+        return np.zeros(data.shape[0], dtype=np.float64)
+    unit = data / norms
+    mean = unit.mean(axis=0)
+    mean_norm = float(np.linalg.norm(mean))
+    if not np.isfinite(mean_norm) or mean_norm <= 0:
+        return np.zeros(data.shape[0], dtype=np.float64)
+    mean = mean / mean_norm
+    return np.clip(1.0 - unit @ mean, 0.0, 2.0)
 
 
 def cluster_hdbscan(matrix: np.ndarray, min_cluster_size: int = 15) -> tuple[np.ndarray, int]:
@@ -288,14 +388,15 @@ def fidelity_metrics(distance: np.ndarray, coordinates: np.ndarray, k: int = 10)
     except Exception:
         pass
     # Neighbourhood recall: of each point's true neighbours, how many are still
-    # among its projected neighbours?
+    # among its projected neighbours? A point is not its own neighbour, and
+    # including it would inflate the score by one hit per point.
     projected = np.sqrt(((coordinates[:, None, :] - coordinates[None, :, :]) ** 2).sum(axis=2))
-    true_rank = np.argsort(np.argsort(distance, axis=1), axis=1)
-    proj_rank = np.argsort(np.argsort(projected, axis=1), axis=1)
     recalls = []
     for index in range(n):
-        true_neighbours = set(np.argsort(true_rank[index])[:neighbors].tolist())
-        projected_neighbours = set(np.argsort(proj_rank[index])[:neighbors].tolist())
+        true_order = np.argsort(distance[index], kind='stable')
+        true_neighbours = set(true_order[true_order != index][:neighbors].tolist())
+        proj_order = np.argsort(projected[index], kind='stable')
+        projected_neighbours = set(proj_order[proj_order != index][:neighbors].tolist())
         if true_neighbours:
             recalls.append(len(true_neighbours & projected_neighbours) / len(true_neighbours))
     if recalls:
@@ -331,54 +432,68 @@ def _mds_coordinates(distance: np.ndarray, seed: int) -> np.ndarray:
     raise ProjectionError(f"无法计算 MDS 坐标：{last_error}", "mds_failed")
 
 
+def _project_once(matrix: np.ndarray, distance: np.ndarray, method: str,
+                  neighbors: int, seed: int) -> np.ndarray:
+    """One projection, through exactly the code path the page uses.
+
+    The stability check has to compare the real pipeline with itself. Running a
+    different implementation here (sklearn's MDS instead of the classical
+    eigendecomposition, or UMAP without the PCA pre-reduction) would measure
+    the difference between two algorithms rather than the effect of the seed.
+    """
+    if method == 'umap':
+        coordinates, _, _ = project_umap(matrix, neighbors=neighbors, seed=seed)
+        return coordinates
+    if method == 'pca':
+        return project_pca(matrix)[0]
+    return project_mds(distance)[0]
+
+
 def stability(matrix: np.ndarray, method: str, neighbors: int, repeats: int = 2) -> dict:
-    """Do the same neighbourhoods survive a different random seed?"""
+    """Would a different random seed have produced the same picture?
+
+    PCA and classical MDS are deterministic: their coordinates do not depend on
+    a seed at all, so a seed-stability score for them would be a meaningless
+    number sitting in a quality panel. They report 'not applicable' instead.
+    """
+    if method not in ('umap',):
+        return {'checked': False, 'applicable': False, 'agreement': None, 'runs': 0,
+                'note': '该方法是确定性的，换随机种子不会改变结果，稳定性检验对它不适用。'}
     if matrix.shape[0] < 20:
-        return {'checked': False, 'agreement': None}
+        return {'checked': False, 'applicable': True, 'agreement': None, 'runs': 0,
+                'note': '条目太少（<20），不足以评估投影稳定性。'}
     try:
         from scipy.stats import spearmanr
     except ImportError:
-        return {'checked': False, 'agreement': None}
-    try:
-        from sklearn.manifold import MDS
-        from sklearn.decomposition import PCA
-    except ImportError:
-        return {'checked': False, 'agreement': None}
+        return {'checked': False, 'applicable': True, 'agreement': None, 'runs': 0,
+                'note': '缺少 scipy，未计算稳定性。'}
+    runs = int(max(2, min(repeats, 6)))
     distance = cosine_distance_matrix(matrix)
-    base = None
+    layouts = []
+    for index in range(runs):
+        layouts.append(_project_once(matrix, distance, method, neighbors, SEED + index * 101))
+    # Pairwise agreement over all pairs of runs, not just against the first.
     agreements = []
-    for seed in (SEED, SEED + 101):
-        if method == 'umap':
-            try:
-                import umap  # type: ignore
-                reducer = umap.UMAP(n_components=2, n_neighbors=int(max(2, min(neighbors, len(matrix) - 1))),
-                                     min_dist=0.1, metric='cosine', random_state=seed, init='spectral')
-                coordinates = reducer.fit_transform(matrix.astype(np.float32))
-            except Exception:
-                coordinates = _mds_coordinates(distance, seed)
-        elif method == 'pca':
-            coordinates = PCA(n_components=2, random_state=seed).fit_transform(matrix)
-        else:
-            coordinates = _mds_coordinates(distance, seed)
-        if base is None:
-            base = coordinates
-            continue
-        flat_a, flat_b = base, coordinates
-        n = len(flat_a)
-        upper = np.triu_indices(n, k=1)
-        a = np.sqrt(((flat_a[:, None, :] - flat_a[None, :, :]) ** 2).sum(axis=2))[upper]
-        b = np.sqrt(((flat_b[:, None, :] - flat_b[None, :, :]) ** 2).sum(axis=2))[upper]
-        if np.std(a) > 0 and np.std(b) > 0:
-            agreements.append(float(spearmanr(a, b).statistic))
+    for i in range(len(layouts)):
+        for j in range(i + 1, len(layouts)):
+            flat_a, flat_b = layouts[i], layouts[j]
+            upper = np.triu_indices(len(flat_a), k=1)
+            a = np.sqrt(((flat_a[:, None, :] - flat_a[None, :, :]) ** 2).sum(axis=2))[upper]
+            b = np.sqrt(((flat_b[:, None, :] - flat_b[None, :, :]) ** 2).sum(axis=2))[upper]
+            if np.std(a) > 0 and np.std(b) > 0:
+                agreements.append(float(spearmanr(a, b).statistic))
     if not agreements:
-        return {'checked': False, 'agreement': None}
-    return {'checked': True, 'agreement': float(np.mean(agreements))}
+        return {'checked': False, 'applicable': True, 'agreement': None, 'runs': runs,
+                'note': '两次投影之间无法比较距离结构。'}
+    return {'checked': True, 'applicable': True, 'agreement': float(np.mean(agreements)),
+            'runs': runs, 'pairs': len(agreements),
+            'note': f'{runs} 次不同随机种子的投影，两两比较距离排序的一致性。'}
 
 
 def project_and_cluster(matrix: np.ndarray, spreads: np.ndarray, *, method: str = 'umap',
                         cluster_mode: str = 'hdbscan', k: int = DEFAULT_K,
                         neighbors: int = DEFAULT_NEIGHBORS, seed: int = SEED,
-                        with_stability: bool = True) -> dict:
+                        with_stability: bool = True, repeats: int = 2) -> dict:
     """Full pipeline: project, cluster, then measure how lossy the picture is.
 
     Returns coordinates and labels in the order of `matrix` rows; the caller
@@ -403,24 +518,24 @@ def project_and_cluster(matrix: np.ndarray, spreads: np.ndarray, *, method: str 
 
     if cluster_mode == 'hdbscan':
         labels, noise = cluster_hdbscan(matrix)
-        if noise and len(set(labels.tolist()) - {-1}) <= 1:
-            # The embeddings of this library are close to uniformly spread, so
-            # density clustering finds no dense regions. Say so plainly instead
-            # of presenting a wall of noise as if it were a partition.
-            warnings.append(
-                'HDBSCAN 在这份文献库上没有找到密集簇：多数条目被判为噪声。'
-                '这说明该库的语义向量分布接近均匀，主题边界并不清晰——这是数据的事实，不是分区失败。'
-                '可改用 K-means 观察一个稳定的划分，但不要把它当成天然的主题。')
     elif cluster_mode == 'agglomerative':
         labels, noise = cluster_agglomerative(matrix, k), 0
     else:
         labels, noise = cluster_kmeans(matrix, k, seed=seed), 0
+
+    # Report what the partition actually looks like, with the geometry behind
+    # it, rather than asserting a cause from a cluster count.
+    diagnostics = density_diagnostics(matrix, labels, noise)
+    warnings.extend(density_verdict(diagnostics))
     if noise and cluster_mode != 'hdbscan':
         warnings.append(f"{noise} 篇文献没有被划入任何簇。")
 
     metrics = fidelity_metrics(distance, coordinates)
-    metrics['stability'] = stability(matrix, method, neighbors) if with_stability else {'checked': False}
+    metrics['stability'] = stability(matrix, method, neighbors, repeats=repeats) if with_stability \
+        else {'checked': False, 'applicable': False, 'agreement': None, 'runs': 0}
 
     return {'coordinates': coordinates, 'labels': labels, 'explained': explained,
             'metrics': metrics, 'warnings': warnings, 'noise': int(noise),
-            'spreads': spreads, 'distance': distance}
+            'spreads': spreads, 'distance': distance,
+            'centroid_distance': centroid_distances(matrix),
+            'diagnostics': diagnostics}

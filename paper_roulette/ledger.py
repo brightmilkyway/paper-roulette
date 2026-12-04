@@ -656,12 +656,38 @@ def _evidence_map(evidence: dict, keys: list[str]) -> dict[str, dict]:
 
 
 def _relevance(text: str, dimension: str) -> int:
+    """How much a passage speaks to this comparison dimension.
+
+    Plain substring counting is weak for Chinese: a dimension like "操作化方式"
+    will not match a passage that says "如何将概念转化为可测量的指标" even
+    though they are the same thing. So besides the whole phrase, the text is
+    also compared on character bigrams, which lets a long Chinese phrase match
+    a passage that shares part of it, and on individual characters, which
+    keeps short but meaningful overlaps visible.
+    """
     if not dimension:
         return 0
-    score = text.count(dimension)
-    for token in re.split(r'[\s,，。、/·]+', dimension):
-        if len(token) >= 2 and token != dimension:
-            score += text.count(token)
+    score = 0
+    haystack = text.lower()
+    needle = dimension.lower()
+    # Whole phrase: strongest signal.
+    if needle and needle in haystack:
+        score += 6
+    # Character bigrams: partial overlap on Chinese compounds.
+    if len(needle) >= 2:
+        bigrams = [needle[i:i + 2] for i in range(len(needle) - 1)]
+        hits = sum(1 for gram in bigrams if gram in haystack)
+        score += hits * 2
+    # Individual characters, but only those that carry meaning on their own.
+    # Single characters are noisy, so they count for less.
+    for char in set(needle):
+        if len(char) == 1 and char.isalnum() and char in haystack:
+            score += 1
+    # Latin words: match them as whole words.
+    for token in re.split(r'[\s,，。、/·;；:：]+', dimension):
+        token = token.strip().lower()
+        if len(token) >= 2 and token != needle and re.search(r'\b%s\b' % re.escape(token), haystack):
+            score += 3
     return score
 
 

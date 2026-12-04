@@ -52,6 +52,11 @@ function yearRange() {
   return [Math.min(...years), Math.max(...years)];
 }
 
+function spreadRange() {
+  const values = state.points.map((p) => Number(p.spread)).filter((v) => Number.isFinite(v));
+  return values.length ? [Math.min(...values), Math.max(...values)] : [0, 1];
+}
+
 function colorOf(point) {
   const mode = state.colorMode;
   if (mode === 'collection') return point.collections.length ? hashColor(point.collections[0]) : '#b9c2ae';
@@ -60,11 +65,20 @@ function colorOf(point) {
     if (!Number.isFinite(point.year)) return '#c3c9ba';
     return lerpColor('#d6e99d', '#2f4c38', high > low ? (point.year - low) / (high - low) : 0.5);
   }
-  if (mode === 'radius') return lerpColor('#dbe7c2', '#7a4a3a', Number.isFinite(point.radius) ? point.radius : 0);
+  if (mode === 'spread') {
+    const [low, high] = spreadRange();
+    if (!Number.isFinite(point.spread)) return '#c3c9ba';
+    return lerpColor('#dbe7c2', '#7a4a3a', high > low ? (point.spread - low) / (high - low) : 0.5);
+  }
+  if (mode === 'centroid') {
+    // Already normalised to [0,1] against the library's own range, and
+    // computed in the original vector space, not from the picture.
+    return lerpColor('#dbe7c2', '#7a4a3a', Number.isFinite(point.centroidRelative) ? point.centroidRelative : 0);
+  }
   return clusterColor(point.cluster);
 }
 
-function radiusOf(point) { return Number.isFinite(point.radius) ? point.radius : 0; }
+function radiusOf(point) { return Number.isFinite(point.centroidRelative) ? point.centroidRelative : 0; }
 
 /* ---------------------------------------------------------------- data load */
 
@@ -80,14 +94,6 @@ function enrich(payload) {
   state.settings = payload.settings || {};
   state.clusters = payload.clusters || [];
   const points = payload.points || [];
-  const centerX = points.length ? points.reduce((sum, p) => sum + p.x, 0) / points.length : 0;
-  const centerY = points.length ? points.reduce((sum, p) => sum + p.y, 0) / points.length : 0;
-  let farthest = 0;
-  for (const point of points) {
-    point.radius = Math.hypot(point.x - centerX, point.y - centerY);
-    farthest = Math.max(farthest, point.radius);
-  }
-  for (const point of points) point.radius = farthest > 0 ? point.radius / farthest : 0;
   state.points = points;
   state.lookup = new Map(points.map((p) => [p.key, p]));
   state.stats = payload.stats || {};
@@ -275,12 +281,19 @@ function renderQuality() {
   const recall = metrics.neighborhood_recall;
   const rank = metrics.distance_rank_correlation;
   const stability = metrics.stability || {};
+  // Honest label: a deterministic projection has no seed stability to report,
+  // and showing a blank tile would read as "not measured".
+  const stabilityValue = stability.checked ? stability.agreement : null;
+  const stabilityHint = stability.checked ? (stability.note || '换随机种子后主要距离结构是否保持（1 为完全一致）')
+    : (stability.applicable === false
+        ? (stability.note || '确定性方法，换种子不改变结果，该指标不适用')
+        : (stability.note || '未能计算'));
+  const stabilityName = stability.checked ? '稳定性' : (stability.applicable === false ? '稳定性 · 不适用' : '稳定性');
   $('#quality-metrics').innerHTML = [
     metricRow('trustworthiness@10', trust, '越高表示投影越少制造原空间里不存在的近邻'),
-    metricRow('邻域召回', recall, '原空间的重要近邻有多少在图上仍然靠近'),
+    metricRow('邻域召回', recall, '原空间的重要近邻有多少在图上仍然靠近（不含点自身）'),
     metricRow('距离秩相关', rank, '原空间与图上的距离排序一致程度（Spearman）'),
-    metricRow('稳定性', stability.checked ? stability.agreement : null,
-      '换随机种子后主要距离结构是否保持（1 为完全一致）'),
+    metricRow(stabilityName, stabilityValue, stabilityHint),
   ].join('');
 
   $('#scope-pill').textContent = `文库 ${stats.library_total ?? '—'} 篇 · 图上 ${stats.mapped ?? state.points.length} 篇 · ${methodName}`;
@@ -310,18 +323,11 @@ function legendColors() {
     const [low, high] = yearRange();
     return [0, 0.5, 1].map((t) => ({ color: lerpColor('#d6e99d', '#2f4c38', t), name: t === 0 ? `早年 ${low}` : t === 1 ? `近年 ${high}` : '中间年份', size: '', sample: '' }));
   }
-  if (state.colorMode === 'spread') {
-    const values = state.points.map((p) => Number(p.spread)).filter((v) => Number.isFinite(v));
-    const [low, high] = values.length ? [Math.min(...values), Math.max(...values)] : [0, 1];
-    for (const point of state.points) {
-      const value = Number(point.spread);
-      point.color = lerpColor('#dbe7c2', '#7a4a3a', high > low ? (value - low) / (high - low) : 0.5);
-    }
-    return;
-  }
-  if (state.colorMode === 'radius') {
-    return [{ color: lerpColor('#dbe7c2', '#7a4a3a', 0), name: '靠近中心', size: '', sample: '离中心近＝与全库平均方向更接近' },
-      { color: lerpColor('#dbe7c2', '#7a4a3a', 1), name: '远离中心', size: '', sample: '离中心远＝主题更偏、更独立' }];
+  if (state.colorMode === 'centroid') {
+    return [{ color: lerpColor('#dbe7c2', '#7a4a3a', 0), name: '靠近全库平均方向', size: '',
+              sample: '与全库平均方向的余弦距离小＝主题更居中' },
+      { color: lerpColor('#dbe7c2', '#7a4a3a', 1), name: '远离全库平均方向', size: '',
+        sample: '余弦距离大＝主题更偏、更独立（在原始 1024 维空间上算，不是从图上算）' }];
   }
   if (state.colorMode === 'spread') {
     return [{ color: lerpColor('#dbe7c2', '#7a4a3a', 0), name: '主题集中', size: '', sample: '内部文本块彼此接近＝论文聚焦单一主题' },
@@ -379,7 +385,7 @@ function rowHtml(row) {
   const point = row.point || state.lookup.get(row.key);
   const selected = state.selected && state.selected.key === row.key;
   const color = point ? colorOf(point) : '#ffffff';
-  const word = point ? `分区 ${point.cluster + 1}` : '无向量';
+  const word = point ? clusterLabel(point.cluster) : '无向量';
   return `<button class="row${selected ? ' selected' : ''}" data-key="${esc(row.key)}" role="listitem" title="${esc(row.title)}">
     <span class="cell-title"><span class="swatch" style="background:${color}"></span><span><span>${esc(row.title || '（无标题）')}</span><small>${esc((row.authors || []).slice(0, 2).join(' / ') || row.journal || '')}</small></span></span>
     <span class="cell-year">${esc(row.year ?? '—')}</span>
@@ -430,7 +436,7 @@ function renderDetail() {
       <dt>年份</dt><dd>${esc(point.year ?? '未提供')}</dd>
       <dt>来源</dt><dd>${esc(point.journal || '—')}</dd>
       <dt>作者</dt><dd>${esc((point.authors || []).join(' / ') || '未提供')}</dd>
-      <dt>分区</dt><dd>分区 ${point.cluster + 1} · 离中心 ${show(point.radius)}</dd>
+      <dt>分区</dt><dd>${clusterLabel(point.cluster)} · 与全库平均方向余弦距离 ${Number.isFinite(point.centroidDistance) ? point.centroidDistance.toFixed(3) : '—'}</dd>
       <dt>Zotero</dt><dd>${esc(point.key)}</dd>
     </dl>
     <div class="d-actions">
@@ -499,7 +505,7 @@ function bindViewport() {
     }
     if (point) {
       tooltip.hidden = false;
-      tooltip.innerHTML = `<b>${esc(point.title || '（无标题）')}</b>${esc(point.year ?? '年份未提供')} · ${esc(point.journal || '未标注来源')}<small>分区 ${point.cluster + 1} · ${esc(point.key)}</small>`;
+      tooltip.innerHTML = `<b>${esc(point.title || '（无标题）')}</b>${esc(point.year ?? '年份未提供')} · ${esc(point.journal || '未标注来源')}<small>${clusterLabel(point.cluster)} · ${esc(point.key)}</small>`;
       const offsetX = x + 16 + 330 > size.w ? x - 340 : x + 16;
       tooltip.style.left = Math.max(6, offsetX) + 'px';
       tooltip.style.top = Math.max(6, Math.min(y - 10, size.h - 92)) + 'px';

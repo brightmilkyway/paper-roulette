@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Body
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from .store import Store
 from . import journals
 from . import export as export_module
+from .bridge import BridgeError, bridge_summary, review_question as bridge_review_question, validate_bridge
 from .zotero import ZoteroGateway, IntegrationError
 from .analysis import Analyzer, AnalysisError
 
@@ -306,10 +307,88 @@ def create_app(gateway=None, analyzer=None, store=None):
             check_key(key)
         return s.save_topic(body.name, body.keys, body.id)
 
+    # --- Bridge Lab ---------------------------------------------------------
+    #
+    # Manual by design: the user writes the cross-disciplinary hypothesis and
+    # points at both sides. The tool keeps the record, holds the mapping
+    # verdicts, and can hand the hypothesis to a batch review for checking.
+    # See docs/ADR-006.md.
+
+    @app.get('/api/bridges')
+    def bridges():
+        rows = s.bridges()
+        titles = {str(p.get('key')): str(p.get('title') or '') for p in g.items()}
+        out = []
+        for row in rows:
+            summary = bridge_summary(row)
+            summary['source_titles'] = [titles.get(k, '') for k in (row.get('source_keys') or [])][:6]
+            summary['target_titles'] = [titles.get(k, '') for k in (row.get('target_keys') or [])][:6]
+            summary['updated'] = row.get('updated')
+            out.append(summary)
+        return {'bridges': out}
+
+    @app.post('/api/bridges')
+    def save_bridge(body: dict = Body(default={})):
+        try:
+            payload = validate_bridge(body)
+        except BridgeError as exc:
+            raise HTTPException(422, exc.message)
+        for key in payload['source_keys'] + payload['target_keys']:
+            check_key(key)
+        return s.save_bridge(payload)
+
+    @app.get('/api/bridges/{bridge_id}')
+    def bridge_detail(bridge_id: str):
+        row = s.bridge(bridge_id)
+        if not row:
+            raise HTTPException(404, '找不到这条跨界线索。')
+        detail = bridge_summary(row)
+        detail['mappings'] = row.get('mappings') or []
+        detail['notes'] = row.get('notes') or ''
+        detail['created'] = row.get('created')
+        detail['question'] = bridge_review_question(row)
+        return detail
+
+    @app.delete('/api/bridges/{bridge_id}')
+    def delete_bridge(bridge_id: str):
+        if not s.bridge(bridge_id):
+            raise HTTPException(404, '找不到这条跨界线索。')
+        s.delete_bridge(bridge_id)
+        return {'ok': True}
+
+    @app.post('/api/bridges/{bridge_id}/review')
+    def review_bridge(bridge_id: str, body: dict = Body(default={})):
+        """Send a bridge hypothesis into a batch review for checking."""
+        row = s.bridge(bridge_id)
+        if not row:
+            raise HTTPException(404, '找不到这条跨界线索。')
+        if not a.status().get('ready'):
+            raise HTTPException(503, '当前 AI 配置不可用，请查看连接状态。')
+        keys = list(dict.fromkeys((row.get('source_keys') or []) + (row.get('target_keys') or [])))
+        if not keys:
+            raise HTTPException(422, '这条线索没有指认任何文献。')
+        if len(keys) > 30:
+            raise HTTPException(422, '一次最多比较 30 篇，请先精简这条线索的文献范围。')
+        if not app.state.job_slots.acquire(blocking=False):
+            raise HTTPException(429, '已有 4 个任务在运行或排队，请等其中一个完成。')
+        try:
+            request = AnalyzeRequest(keys=keys, question=bridge_review_question(row),
+                                     allow_cloud=bool(body.get('allow_cloud')))
+            job_id = s.create_job('batch')
+            app.state.pool.submit(run_review, job_id, request)
+        except Exception:
+            app.state.job_slots.release()
+            raise
+        return {'job_id': job_id}
+
     def run_review(job_id, body):
         try:
             s.job_update(job_id, status='running', progress='准备论文材料')
             cards, failures = [], []
+            # The original evidence is kept so the synthesis stage can go back
+            # to the text. Re-ordering the quotes that single-paper analysis
+            # already selected cannot recover a passage that stage missed.
+            evidence_by_key = {}
             papers = [(key, None) for key in dict.fromkeys(body.keys)] + [(str(p.get('external_id') or i), p) for i, p in enumerate(body.external)]
             for i, (key, external) in enumerate(papers):
                 s.job_update(job_id, progress=f'逐篇速览 {i + 1}/{len(papers)}')
@@ -323,6 +402,7 @@ def create_app(gateway=None, analyzer=None, store=None):
                     else:
                         paper = g.paper(key)
                         evidence = g.evidence(key)
+                    evidence_by_key[key] = evidence
                     related, related_warnings = [], []
                     if not external:
                         try:
@@ -354,7 +434,7 @@ def create_app(gateway=None, analyzer=None, store=None):
                 raise AnalysisError('所有论文处理失败。请检查模型或全文读取状态。')
             if len(papers) > 1:
                 s.job_update(job_id, progress='发现比较维度，再逐维对照、裁决分歧', result={'cards': cards, 'failures': failures})
-                result = a.synthesize(cards, question=body.question)
+                result = a.synthesize(cards, question=body.question, evidence_by_key=evidence_by_key)
                 result['cards'] = cards
             else:
                 result = cards[0]

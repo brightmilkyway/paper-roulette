@@ -317,6 +317,52 @@ def _sections(raw: dict, verify, warnings: list[str], headings: tuple[str, ...],
     return result
 
 
+def _retrieve_for_dimension(cards: list[dict], evidence_by_key: dict, dimension: str,
+                            *, per_paper: int = 6) -> list[dict]:
+    """Retrieve fresh evidence for one comparison dimension from the source text.
+
+    This is the difference between re-ordering the quotes single-paper
+    analysis produced and actually going back to the pages: a passage that
+    stage did not quote can still be relevant to this dimension, and it should
+    be able to enter the comparison.
+
+    Papers whose full text was never read cannot contribute here. They are
+    not silently dropped: the caller records the degradation, and the slices
+    that do exist are still given a fair share of the budget.
+    """
+    if not isinstance(evidence_by_key, dict) or not evidence_by_key:
+        return []
+    keys = []
+    for card in cards:
+        for key in card.get('source_keys', []) or []:
+            if isinstance(key, str) and key and key not in keys:
+                keys.append(key)
+    if not keys:
+        return []
+    usable = [key for key in keys if isinstance(evidence_by_key.get(key), dict)]
+    if not usable:
+        return []
+    try:
+        from .ledger import slice_evidence
+        rows = slice_evidence(evidence_by_key, usable, per_paper=per_paper, dimension=dimension)
+    except Exception:
+        return []
+    slices = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        quote = str(row.get('quote') or '').strip()
+        if not quote:
+            continue
+        slices.append({'key': str(row.get('key') or ''), 'page': row.get('page'),
+                       'quote': quote[:400], 'source': row.get('source'),
+                       'claim': str(row.get('claim') or '')[:220]})
+    if not slices:
+        return []
+    slices.sort(key=lambda row: (row['key'], str(row.get('page')), row.get('source') or '', row['quote']))
+    return slices
+
+
 def _portrait_from_ledger(card: dict) -> dict | None:
     """Turn an evidence ledger into the research-design portrait the comparison
     stage reasons over.
@@ -363,7 +409,13 @@ def _portrait_from_ledger(card: dict) -> dict | None:
         'o': take('operationalization', 'method'),
         's': take('unit_of_analysis', 'context', 'data'),
         'e': str(ledger.get('coverage') or 'unknown'),
-        'l': take('limitations', 'assumptions'),
+        # Assumptions and limitations are separate fields, because the
+        # dimension-discovery prompt asks for them separately: an author's
+        # stated limitation is not the same thing as an assumption the paper
+        # makes and never names. Falling back from one to the other would
+        # quietly answer a different question.
+        'a': take('assumptions'),
+        'l': take('limitations'),
         'm': take('findings', 'argument_structure'),
     }
 
@@ -1038,15 +1090,25 @@ class Analyzer:
             'provider': self._settings.provider, 'usage': audit['usage'], 'audit': audit,
         })
 
-    def synthesize(self, cards: list[dict], question: str = '') -> dict:
+    def synthesize(self, cards: list[dict], question: str = '',
+                   evidence_by_key: dict | None = None) -> dict:
+        """Cross-paper synthesis.
+
+        `evidence_by_key` is the original per-paper evidence (pages and
+        abstract). When it is present, each comparison dimension retrieves
+        fresh material from the source text instead of re-ordering the quotes
+        that single-paper analysis already happened to select — otherwise a
+        passage that stage missed could never enter the comparison.
+        """
         requests: list[dict] = []
         try:
-            return self._synthesize(cards, question, requests)
+            return self._synthesize(cards, question, requests, evidence_by_key)
         except AnalysisError as exc:
             exc.audit = self._audit(requests)
             raise
 
-    def _synthesize(self, cards: list[dict], question: str, requests: list[dict]) -> dict:
+    def _synthesize(self, cards: list[dict], question: str, requests: list[dict],
+                    evidence_by_key: dict | None = None) -> dict:
         """Six-stage cross-paper comparison.
 
         The comparison dimensions are discovered from this batch's research
@@ -1141,11 +1203,34 @@ class Analyzer:
             '⑥ confidence 与 downgrades 按 GRADE-CERQual 四组件自评（方法学限制 / 一致性 / 数据充分性 / 相关性）。'
         )
         matrix_cells, contrasts, verdicts = [], [], []
+        retrieval_stats = {'dimensions': 0, 'from_source': 0, 'from_card': 0,
+                           'papers_without_source': 0, 'degraded': []}
         for index, dimension in enumerate(dimensions, 1):
+            dimension_name = dimension.get('name', '') if isinstance(dimension, dict) else str(dimension)
             # Evidence is budgeted per paper, round-robin, so no paper is starved
             # of a voice in the comparison. The old global truncation let the
             # first papers eat the whole allowance.
-            slices = _fair_slices(cards, per_paper=6, dimension=dimension.get('name', ''))
+            slices = _fair_slices(cards, per_paper=6, dimension=dimension_name)
+            retrieval_stats['dimensions'] += 1
+            # `None` means the caller did not use source retrieval at all; an
+            # empty dict means it was used but nothing was read. The two are
+            # different facts and the report must not conflate them.
+            if evidence_by_key is not None:
+                # Real dimension-specific retrieval: go back to the pages for
+                # this dimension, rather than re-ordering whatever the
+                # single-paper stage happened to quote.
+                source_slices = _retrieve_for_dimension(cards, evidence_by_key, dimension_name,
+                                                        per_paper=6)
+                if source_slices:
+                    slices = source_slices
+                    retrieval_stats['from_source'] += 1
+                else:
+                    retrieval_stats['from_card'] += 1
+                    retrieval_stats['degraded'].append(dimension_name)
+                    retrieval_stats['papers_without_source'] += len(
+                        [key for card in cards
+                         for key in (card.get('source_keys') or [])
+                         if not isinstance(evidence_by_key.get(key), dict)])
             fixed = {'question': question, 'dimension': dimension, 'digests': digests}
             stage_base = 'synth:dim:%d' % index
             dimension_ok = False
@@ -1242,10 +1327,31 @@ class Analyzer:
             'concept_mismatch，并在 why 里写明是哪一项不同，不得与 real_conflict 混用；'
             '③ complementary 用于两篇各补上对方没有的部分；'
             '④ strength 为 0-10 连续置信度：≥8 才算可报告的冲突，5-7 视为待核候选，<5 不写进结论；'
-            '⑤ 证据不足就判 insufficient_evidence，不要猜；⑥ 不得新增输入里没有的对照。'
+            '⑤ 证据不足就判 insufficient_evidence，不要猜；⑥ 不得新增输入里没有的对照。\n'
+            '⑦ 每条对照都附了支撑它的引文（evidence），有的还附了原文页（source_pages）：'
+            '判定 real_conflict 前请核对这些引文是否真的指向相反的方向——'
+            '若引文与论断的方向一致，就不构成 real_conflict。'
         )
-        triage_input = [{'ref': c['ref'], 'dimension': c['dimension'], 'text': c['text'],
-                         'pairs': c['pairs'], 'confidence': c['confidence']} for c in contrasts][:40]
+        # The triage stage sees the quotes that support each contrast, and the
+        # source pages behind them. Adjudicating a claim without the text that
+        # supports it means the adjudicator can only guess at what the claim
+        # rests on.
+        triage_input = []
+        for contrast in contrasts[:40]:
+            row = {'ref': contrast['ref'], 'dimension': contrast['dimension'], 'text': contrast['text'],
+                   'pairs': contrast['pairs'], 'confidence': contrast['confidence'],
+                   'evidence': [{'key': item.get('key'), 'page': item.get('page'),
+                                 'quote': str(item.get('quote') or '')[:300],
+                                 'source': item.get('source')}
+                                for item in (contrast.get('evidence') or [])[:4]
+                                if isinstance(item, dict)]}
+            if evidence_by_key is not None and isinstance(contrast.get('dimension'), str):
+                source_rows = _retrieve_for_dimension(
+                    cards, evidence_by_key, contrast['dimension'], per_paper=2)
+                pair_keys = {str(key) for key in (contrast.get('pairs') or [])}
+                row['source_pages'] = [item for item in source_rows
+                                       if not pair_keys or item['key'] in pair_keys][:6]
+            triage_input.append(row)
         verdict_map: dict[str, dict] = {}
         if triage_input:
             try:
@@ -1272,15 +1378,20 @@ class Analyzer:
 
         # --- S4: argument line and gaps ---------------------------------------
         argument_task = (
-            '输入：①这批文献的研究设计画像；②各维度的对照论断与置信度；③冲突裁决结果。\n'
+            '输入：①这批文献的研究设计画像；②各维度的对照论断与置信度；③冲突裁决结果；④这些论断所依据的引文。\n'
             '只返回 JSON：{"argument":"这批文献合起来能支撑什么论证——它们各自回答了这个问题的哪一部分、'
             '如何拼成更完整的图景（≤500字，分析性，不要逐篇复述）",'
-            '"analytical_themes":[{"name":"分析性主题（≤14字）","text":"它解释了什么、为什么必须把这些文献合起来才能得到（≤250字）"}],'
-            '"gaps":[{"text":"证据缺口：要回答这个问题，这批文献缺什么（对象/尺度/时间/方法）","why_it_matters":"…"}],'
+            '"argument_refs":["支撑这段论证的论文 key"],'
+            '"analytical_themes":[{"name":"分析性主题（≤14字）","text":"它解释了什么、为什么必须把这些文献合起来才能得到（≤250字）",'
+            '"refs":["支撑它的论文 key"]}],'
+            '"gaps":[{"text":"证据缺口：要回答这个问题，这批文献缺什么（对象/尺度/时间/方法）","why_it_matters":"…",'
+            '"refs":["支撑这一判断的论文 key"]}],'
             '"unresolved":[{"text":"仍未解决的冲突或不可比（必须来自裁决结果，不得新增）","type":"…"}]}\n'
             '规则：① argument 与 analytical_themes 都是综合推断，不是任何单篇的原文陈述；② 禁止逐篇摘要式复述；'
             '③ gaps 只写「这批文献没有覆盖的」，不要写泛泛的「未来研究可以…」；'
-            '④ 被裁决为不可比的，在这里明确写成「不可比」，不得当成结论。'
+            '④ 被裁决为不可比的，在这里明确写成「不可比」，不得当成结论；'
+            '⑤ argument、analytical_themes 与 gaps 都要给出支撑它的论文 key（refs / argument_refs）：'
+            '推断性文字也要让人能查回它是基于哪几篇得出的——没有依据的段落不要写。'
         )
         argument, themes, gaps, unresolved = '', [], [], []
         try:
@@ -1289,16 +1400,25 @@ class Analyzer:
                               'contrasts': [{'dimension': c['dimension'], 'text': c['text'],
                                              'confidence': c['confidence'],
                                              'verdict': c.get('verdict', {}).get('type', '')} for c in contrasts][:30],
+                              'evidence': [{'key': item.get('key'), 'page': item.get('page'),
+                                            'quote': str(item.get('quote') or '')[:240],
+                                            'source': item.get('source')}
+                                           for c in contrasts[:30]
+                                           for item in (c.get('evidence') or [])[:2]
+                                           if isinstance(item, dict)][:60],
                               'coverage_note': coverage_note},
                              argument_task, requests, max_tokens=6000)
             argument = str(raw.get('argument') or '')[:1600]
+            argument_refs = _strings(raw.get('argument_refs'))[:8]
             for row in raw.get('analytical_themes', []) if isinstance(raw.get('analytical_themes'), list) else []:
                 if isinstance(row, dict) and row.get('text'):
-                    themes.append({'name': str(row.get('name') or '')[:40], 'text': str(row['text'])[:600]})
+                    themes.append({'name': str(row.get('name') or '')[:40], 'text': str(row['text'])[:600],
+                                   'refs': _strings(row.get('refs'))[:6]})
             for row in raw.get('gaps', []) if isinstance(raw.get('gaps'), list) else []:
                 if isinstance(row, dict) and row.get('text'):
                     gaps.append({'text': str(row['text'])[:500],
-                                 'why_it_matters': str(row.get('why_it_matters') or '')[:400]})
+                                 'why_it_matters': str(row.get('why_it_matters') or '')[:400],
+                                 'refs': _strings(row.get('refs'))[:6]})
             for row in raw.get('unresolved', []) if isinstance(raw.get('unresolved'), list) else []:
                 if isinstance(row, dict) and row.get('text'):
                     unresolved.append({'text': str(row['text'])[:500], 'type': str(row.get('type') or '')[:60]})
@@ -1313,6 +1433,24 @@ class Analyzer:
                 checked = verify(citation) if citation else None
                 if checked and checked not in out:
                     out.append(checked)
+            return out
+
+        def cite_for_refs(refs):
+            """Attach the quotes that support a paper reference.
+
+            The synthesis argument is an inference, but the papers it rests on
+            should still be traceable. The quotes attached here are the ones
+            already verified against the cards, so a reference never carries a
+            quotation that could not be found in the source.
+            """
+            out = []
+            for ref in refs or []:
+                if not isinstance(ref, str) or not ref:
+                    continue
+                for evidence in allowed.values():
+                    if evidence.get('key') == ref and evidence not in out:
+                        out.append(evidence)
+                        break
             return out
 
         sections = []
@@ -1355,15 +1493,22 @@ class Analyzer:
 
         argument_claims = []
         if argument:
-            argument_claims.append({'text': argument, 'kind': 'inference', 'evidence': []})
+            argument_claims.append({'text': argument, 'kind': 'inference',
+                                    'evidence': cite_for_refs(argument_refs),
+                                    'refs': argument_refs})
         for theme in themes:
             argument_claims.append({'text': ('【%s】' % theme['name']) + theme['text'],
-                                    'kind': 'inference', 'evidence': []})
+                                    'kind': 'inference',
+                                    'evidence': cite_for_refs(theme.get('refs') or []),
+                                    'refs': theme.get('refs') or []})
         if argument_claims:
             sections.append({'heading': '综合论证', 'claims': argument_claims})
 
-        gap_claims = [{'text': g['text'] + ('（为什么重要：%s）' % g['why_it_matters'] if g['why_it_matters'] else ''),
-                       'kind': 'inference', 'evidence': []} for g in gaps]
+        gap_claims = []
+        for g in gaps:
+            gap_claims.append({'text': g['text'] + ('（为什么重要：%s）' % g['why_it_matters'] if g['why_it_matters'] else ''),
+                               'kind': 'inference', 'evidence': cite_for_refs(g.get('refs') or []),
+                               'refs': g.get('refs') or []})
         gap_claims += [{'text': '未解决：' + u['text'], 'kind': 'uncertain', 'evidence': []} for u in unresolved]
         if gap_claims:
             sections.append({'heading': '证据缺口与待解问题', 'claims': gap_claims})
@@ -1372,6 +1517,18 @@ class Analyzer:
             warnings.append('可比性说明：' + coverage_note)
         if not contrasts:
             warnings.append('本批次没有产出可报告的对照论断，报告仅含逐篇卡片。')
+        if retrieval_stats['dimensions']:
+            if retrieval_stats['from_source']:
+                warnings.append('本次比较有 %d/%d 个维度回到了原文重新取证（按维度检索相关段落），'
+                                '其余维度用的是单篇分析已引用的材料。'
+                                % (retrieval_stats['from_source'], retrieval_stats['dimensions']))
+            if retrieval_stats['degraded']:
+                warnings.append('以下维度未能回到原文取证，只能使用单篇分析已引用的材料：'
+                                + '、'.join(retrieval_stats['degraded'][:5]))
+            if retrieval_stats['papers_without_source']:
+                warnings.append('有 %d 篇没有读取到全文，无法参与原文取证；'
+                                '这些篇目的比较依据为其摘要或题录。'
+                                % retrieval_stats['papers_without_source'])
 
         conflicts = {}
         for kind in ('real_conflict', 'scale_mismatch', 'concept_mismatch',
@@ -1392,6 +1549,7 @@ class Analyzer:
             'dimensions': [d['name'] for d in dimensions],
             'matrix': {'dimensions': dimensions, 'cells': matrix_cells},
             'conflicts': conflicts,
+            'retrieval': retrieval_stats,
             'warnings': list(dict.fromkeys(warnings)), 'question': question,
             'model': self._settings.model, 'provider': self._settings.provider,
             'usage': audit['usage'], 'audit': audit,

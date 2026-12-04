@@ -26,6 +26,8 @@ class Store:
             CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, kind TEXT, status TEXT, progress TEXT, result TEXT, error TEXT, created TEXT, updated TEXT);
             CREATE TABLE IF NOT EXISTS subscriptions(id TEXT PRIMARY KEY, name TEXT, url TEXT, issn TEXT, created TEXT);
             CREATE TABLE IF NOT EXISTS picks(id TEXT PRIMARY KEY, external_id TEXT, title TEXT, journal TEXT, doi TEXT, date TEXT, source TEXT, url TEXT, abstract TEXT, kept INTEGER DEFAULT 0, zotero_key TEXT, created TEXT);
+            CREATE TABLE IF NOT EXISTS bridges(id TEXT PRIMARY KEY, title TEXT, hypothesis TEXT, source_domain TEXT, target_domain TEXT,
+                                               source_keys TEXT, target_keys TEXT, mappings TEXT, status TEXT, notes TEXT, created TEXT, updated TEXT);
             ''')
             db.execute("UPDATE jobs SET status='interrupted',error='应用已重启，请重新运行任务。' WHERE status IN ('queued','running')")
 
@@ -190,3 +192,60 @@ class Store:
         with self.db() as db:
             db.execute('INSERT INTO subscriptions VALUES (?,?,?,?,?)', (sub_id, name, url, issn, now()))
         return {'id': sub_id, 'name': name, 'url': url, 'issn': issn}
+
+    # --- Bridge Lab: cross-disciplinary transfer hypotheses -------------------
+    #
+    # A bridge is something the user writes themselves: "the method from A
+    # might work on B, because ...". The store keeps it, with both sides'
+    # papers and the mapping verdicts, so the hypothesis can be checked later
+    # and can be refuted without disappearing.
+
+    def save_bridge(self, data):
+        """Create or update a bridge hypothesis. Returns the stored row."""
+        title = str(data.get('title') or '').strip()
+        hypothesis = str(data.get('hypothesis') or '').strip()
+        if not title or not hypothesis:
+            raise ValueError('跨界线索需要标题和假设陈述。')
+        bridge_id = str(data.get('id') or '') or uuid.uuid4().hex
+        with self.db() as db:
+            existing = db.execute('SELECT id FROM bridges WHERE id=?', (bridge_id,)).fetchone()
+            row = (bridge_id, title[:300], hypothesis[:4000],
+                   str(data.get('source_domain') or '')[:300],
+                   str(data.get('target_domain') or '')[:300],
+                   json.dumps(list(data.get('source_keys') or [])[:40], ensure_ascii=False),
+                   json.dumps(list(data.get('target_keys') or [])[:40], ensure_ascii=False),
+                   json.dumps(data.get('mappings') or [], ensure_ascii=False),
+                   str(data.get('status') or 'pending')[:40],
+                   str(data.get('notes') or '')[:4000])
+            if existing:
+                db.execute('UPDATE bridges SET title=?,hypothesis=?,source_domain=?,target_domain=?,'
+                           'source_keys=?,target_keys=?,mappings=?,status=?,notes=?,updated=? WHERE id=?',
+                           row[1:] + (now(), bridge_id))
+            else:
+                db.execute('INSERT INTO bridges VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                           row + (now(), now()))
+        return self.bridge(bridge_id)
+
+    def bridge(self, bridge_id):
+        with self.db() as db:
+            row = db.execute('SELECT * FROM bridges WHERE id=?', (bridge_id,)).fetchone()
+        return self._bridge_row(row) if row else None
+
+    def bridges(self):
+        with self.db() as db:
+            rows = list(db.execute('SELECT * FROM bridges ORDER BY updated DESC'))
+        return [self._bridge_row(row) for row in rows]
+
+    @staticmethod
+    def _bridge_row(row):
+        data = dict(row)
+        for field in ('source_keys', 'target_keys', 'mappings'):
+            try:
+                data[field] = json.loads(data.get(field) or '[]')
+            except ValueError:
+                data[field] = []
+        return data
+
+    def delete_bridge(self, bridge_id):
+        with self.db() as db:
+            db.execute('DELETE FROM bridges WHERE id=?', (bridge_id,))

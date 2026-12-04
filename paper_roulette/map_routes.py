@@ -118,6 +118,13 @@ def merge_map(result, papers):
         spread = raw.get("spread")
         if isinstance(spread, (int, float)):
             point["spread"] = round(float(spread), 4)
+        # Distance to the library's mean direction, computed in the original
+        # vector space. Kept through the merge so the colour channel and the
+        # detail panel show the same number.
+        for field in ("centroidDistance", "centroidRelative"):
+            value = raw.get(field)
+            if isinstance(value, (int, float)):
+                point[field] = round(float(value), 4)
         points.append(point)
         cluster_titles.setdefault(cluster, []).append(paper.get("title"))
     if dropped:
@@ -203,13 +210,20 @@ def register(app, gateway, store, runner=None, cache_ttl=CACHE_TTL):
 
         coordinates = outcome["coordinates"]
         labels = outcome["labels"]
+        centroid = outcome["centroid_distance"]
+        span = float(centroid.max() - centroid.min()) if len(centroid) else 0.0
         points = []
         for index, key in enumerate(keys):
+            # Normalised to [0,1] so the colour ramp reads the same whatever the
+            # library's absolute spread happens to be.
+            relative = float((centroid[index] - centroid.min()) / span) if span > 0 else 0.0
             point = {"key": key,
                      "x": round(float(coordinates[index, 0]), 6),
                      "y": round(float(coordinates[index, 1]), 6),
                      "cluster": int(labels[index]),
-                     "spread": round(float(spreads[index]), 4)}
+                     "spread": round(float(spreads[index]), 4),
+                     "centroidDistance": round(float(centroid[index]), 4),
+                     "centroidRelative": round(relative, 4)}
             points.append(point)
         cluster_sizes: dict[int, int] = {}
         for label in labels:
@@ -223,6 +237,7 @@ def register(app, gateway, store, runner=None, cache_ttl=CACHE_TTL):
             explained_total=round(float(sum(explained)), 6),
             explained_note="正特征值份额，不是 PCA 方差解释率。",
             metrics=outcome["metrics"],
+            diagnostics=outcome.get("diagnostics") or {},
             noise=outcome["noise"],
             dimensions=int(read_stats.get("dimensions") or matrix.shape[1]),
             warnings=read_warnings + list(outcome["warnings"]),
