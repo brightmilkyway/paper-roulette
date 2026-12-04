@@ -169,11 +169,10 @@ async function renderBridges(){
               transformation:get('transformation'),rationale:row.querySelector('[data-field="rationale"]').value};
     });
     try{
-      const saved=await api('/bridges',{method:'POST',
-        body:JSON.stringify({title:$('#bridge-title').value,hypothesis:$('#bridge-hypothesis').value,
-          source_domain:$('#bridge-source-domain').value,target_domain:$('#bridge-target-domain').value,
-          source_keys:readKeys('#bridge-source-keys'),target_keys:readKeys('#bridge-target-keys'),
-          mappings,status:$('#bridge-status').value,notes:$('#bridge-notes').value})});
+      const saved=await api('/bridges',{title:$('#bridge-title').value,hypothesis:$('#bridge-hypothesis').value,
+        source_domain:$('#bridge-source-domain').value,target_domain:$('#bridge-target-domain').value,
+        source_keys:readKeys('#bridge-source-keys'),target_keys:readKeys('#bridge-target-keys'),
+        mappings,status:$('#bridge-status').value,notes:$('#bridge-notes').value});
       notice('已保存：'+saved.title);
       await loadBridges();
     }catch(error){warnings.innerHTML=`<p class="report-warning">${esc(error.message)}</p>`;}
@@ -201,12 +200,12 @@ async function loadBridges(){
   }).join('')}</section>`:empty('还没有跨界假设。从上面写一条开始。');
   $$('[data-bridge-delete]').forEach(button=>button.onclick=action(async()=>{
     if(!confirm('删除这条跨界假设？'))return;
-    await api('/bridges/'+button.dataset.bridgeDelete,{method:'DELETE'});
+    await api('/bridges/'+button.dataset.bridgeDelete,undefined,'DELETE');
     await loadBridges();
   }));
   $$('[data-bridge-review]').forEach(button=>button.onclick=action(async()=>{
     if(!confirm('这会把这条假设的双方文献送进批量速刷，并向 AI 服务发送原文与引文。继续？'))return;
-    const value=await api('/bridges/'+button.dataset.bridgeReview+'/review',{method:'POST',body:JSON.stringify({allow_cloud:true})});
+    const value=await api('/bridges/'+button.dataset.bridgeReview+'/review',{allow_cloud:true});
     notice('已提交检验任务，正在后台运行。');
     location.hash='#batch';
     const jobId=value.job_id;
