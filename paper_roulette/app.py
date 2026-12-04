@@ -447,6 +447,12 @@ def create_app(gateway=None, analyzer=None, store=None):
                     for bucket, value in (card.get('usage') or {}).items():
                         if isinstance(value, (int, float)):
                             total[bucket] = total.get(bucket, 0) + value
+                # The synthesis stage made calls of its own. Counting only the
+                # per-paper cards would under-report what the batch actually
+                # cost, and the synthesis is usually the larger half.
+                for bucket, value in (result.get('usage') or {}).items():
+                    if isinstance(value, (int, float)):
+                        total[bucket] = total.get(bucket, 0) + value
                 result['usage_total'] = total
             report_keys = list(dict.fromkeys(k for card in cards for k in card.get('source_keys', [])))
             report_id = s.report('batch' if len(papers) > 1 else 'paper', report_keys, result)
