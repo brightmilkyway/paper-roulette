@@ -1,0 +1,20 @@
+# 保持文本文件在仓库中统一为 LF，避免 Windows 上产生无意义的整文件差异。
+* text=auto eol=lf
+
+*.py text eol=lf
+*.js text eol=lf
+*.css text eol=lf
+*.html text eol=lf
+*.md text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.txt text eol=lf
+*.ps1 text eol=lf
+*.cmd text eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.pdf binary

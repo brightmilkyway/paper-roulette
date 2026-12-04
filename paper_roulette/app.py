@@ -1,0 +1,802 @@
+"""Local, single-user Paper Roulette application."""
+import hashlib
+import json
+import os
+import re
+import secrets
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .store import Store
+from . import journals
+from . import export as export_module
+from .zotero import ZoteroGateway, IntegrationError
+from .analysis import Analyzer, AnalysisError
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA = Path(os.environ.get('PAPER_ROULETTE_DATA_DIR', ROOT / 'runtime-data'))
+KEY = re.compile(r'^[A-Z0-9]{8}$')
+MODES = {'random', 'collection', 'forgotten', 'distant', 'related'}
+
+
+class Draw(BaseModel):
+    mode: str = 'random'
+    collection: str = ''
+    query: str = Field(default='', max_length=1000)
+    seed_key: str = ''
+    min_distance: float = Field(default=0, ge=0, le=2)
+    max_distance: float = Field(default=2, ge=0, le=2)
+    exclude: list[str] = Field(default_factory=list, max_length=2000)
+    articles_only: bool = False
+
+
+class Feedback(BaseModel):
+    favorite: bool | None = None
+    read: bool | None = None
+    note: str | None = Field(default=None, max_length=50000)
+
+
+class Topic(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    keys: list[str] = Field(max_length=500)
+    id: str | None = None
+
+
+class AnalyzeRequest(BaseModel):
+    keys: list[str] = Field(default_factory=list, max_length=30)
+    external: list[dict] = Field(default_factory=list, max_length=30)
+    question: str = Field(default='', max_length=3000)
+    refresh: bool = False
+    allow_cloud: bool = False
+
+
+class Subscription(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    url: str = Field(default='', max_length=2000)
+    issn: str = ''
+
+
+class GroupRequest(BaseModel):
+    instruction: str = Field(default='', max_length=1000)
+    allow_cloud: bool = False
+
+
+class JournalReviewRequest(BaseModel):
+    subscription: str = Field(min_length=1, max_length=100)
+    question: str = Field(default='', max_length=2000)
+    max_picks: int = Field(default=8, ge=1, le=30)
+    issue: str = Field(default='', max_length=60)
+    since: str = Field(default='', max_length=40)
+    until: str = Field(default='', max_length=40)
+    latest: int = Field(default=0, ge=0, le=60)
+    allow_cloud: bool = False
+
+
+class ReindexRequest(BaseModel):
+    confirm: bool = False
+    force: bool = False
+
+
+class TranslateRequest(BaseModel):
+    items: list[dict] = Field(default_factory=list, max_length=40)
+    target_language: str = Field(default='简体中文', max_length=50)
+    allow_cloud: bool = False
+
+
+class ImportDOI(BaseModel):
+    doi: str = Field(min_length=7, max_length=300)
+    confirm: bool = False
+
+
+class DepositRequest(BaseModel):
+    external_id: str = Field(min_length=1, max_length=120)
+    title: str = Field(default='', max_length=1000)
+    journal: str = Field(default='', max_length=300)
+    doi: str = Field(default='', max_length=300)
+    date: str = Field(default='', max_length=60)
+    url: str = Field(default='', max_length=1000)
+    abstract: str = Field(default='', max_length=20000)
+    source: str = Field(default='', max_length=60)
+    collection: str = Field(default='', max_length=200)
+    reason: str = Field(default='', max_length=2000)
+    translated_title: str = Field(default='', max_length=1000)
+    subscription: str = Field(default='', max_length=100)
+
+
+def check_key(key):
+    if not KEY.fullmatch(key):
+        raise HTTPException(422, '文献标识应为 8 位 Zotero key。')
+    return key
+
+
+def select_candidate(papers, params, seen, rng=secrets.SystemRandom()):
+    candidates = [p for p in papers if p['key'] not in params.exclude and (not params.articles_only or p.get('item_type') in ('journalArticle', 'conferencePaper'))]
+    if params.collection:
+        candidates = [p for p in candidates if params.collection in p.get('collections', [])]
+    if params.mode == 'forgotten' and candidates:
+        unseen = [p for p in candidates if p['key'] not in seen]
+        if unseen:
+            candidates = unseen
+        else:
+            oldest = min(seen[p['key']] for p in candidates)
+            candidates = [p for p in candidates if seen[p['key']] == oldest]
+    if not candidates:
+        raise HTTPException(404, '当前范围没有可抽取的文献。请扩大范围，或清空本轮排除记录。')
+    return rng.choice(candidates), len(candidates)
+
+
+def report_markdown(report):
+    """Markdown export of a saved report (see export.py for the shared logic)."""
+    return export_module.report_markdown(report)
+
+
+def create_app(gateway=None, analyzer=None, store=None):
+    demo_mode = os.environ.get('PAPER_ROULETTE_DEMO', '').strip().lower() in ('1', 'true', 'yes', 'on')
+    if demo_mode and (gateway is None or analyzer is None):
+        from .demo import DemoAnalyzer, DemoGateway
+        gateway = gateway or DemoGateway()
+        analyzer = analyzer or DemoAnalyzer()
+    app = FastAPI(title='Paper Roulette', docs_url=None, redoc_url=None)
+    app.state.gateway = gateway or ZoteroGateway()
+    app.state.analyzer = analyzer or Analyzer()
+    app.state.store = store or Store(DATA / 'discoveries.sqlite')
+    app.state.demo = demo_mode
+    app.state.token = secrets.token_urlsafe(32)
+    app.state.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='paper-review')
+    app.state.job_slots = threading.BoundedSemaphore(4)
+    app.state.subscription_locks = {}
+    app.state.lock = threading.Lock()
+    app.state.draw_lock = threading.Lock()
+    g, a, s = app.state.gateway, app.state.analyzer, app.state.store
+
+    @app.middleware('http')
+    async def local_only(request: Request, call_next):
+        host = request.headers.get('host', '').split(':')[0]
+        if host not in ('127.0.0.1', 'localhost', 'testserver'):
+            return JSONResponse({'detail': '仅允许从本机访问。'}, 403)
+        origin = request.headers.get('origin')
+        if origin and origin not in (str(request.base_url).rstrip('/'), 'http://localhost:' + str(request.url.port or 80), 'http://127.0.0.1:' + str(request.url.port or 80)):
+            return JSONResponse({'detail': '请求来源不受支持。请在本地应用页面操作。'}, 403)
+        if request.method not in ('GET', 'HEAD', 'OPTIONS') and request.headers.get('x-paper-token') != app.state.token:
+            return JSONResponse({'detail': '页面已失效，请刷新后重试。'}, 403)
+        response = await call_next(request)
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+        response.headers['Referrer-Policy'] = 'no-referrer'
+        if request.url.path.startswith('/static') or request.url.path == '/':
+            response.headers['Cache-Control'] = 'no-store, must-revalidate'
+        response.headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"
+        return response
+
+    @app.exception_handler(IntegrationError)
+    @app.exception_handler(AnalysisError)
+    @app.exception_handler(journals.JournalError)
+    async def integration_error(request, exc):
+        return JSONResponse({'detail': str(exc)}, 503)
+
+    @app.get('/')
+    def index():
+        return FileResponse(Path(__file__).parent / 'static' / 'index.html')
+
+    @app.get('/favicon.ico', include_in_schema=False)
+    def favicon():
+        return Response(status_code=204)
+
+    @app.get('/api/bootstrap')
+    def bootstrap():
+        return {'token': app.state.token, 'ai': a.status(), 'version': '0.1.0',
+                'scope_note': '阅读状态与访问时间仅指本工具内的记录。', 'session': 'Paper Roulette',
+                'demo': app.state.demo}
+
+    @app.get('/api/status')
+    def status():
+        return {'zotero': g.status(), 'ai': a.status(), 'data_dir': str(s.path.parent)}
+
+    def collection_scope(collection):
+        if not collection:
+            return None
+        cols = g.collections()
+        if collection not in {c['key'] for c in cols}:
+            raise HTTPException(422, '所选 Zotero 合集已不存在，请刷新文献库。')
+        scope = {collection}
+        while True:
+            expanded = scope | {c['key'] for c in cols if c.get('parentCollection') in scope}
+            if expanded == scope:
+                return scope
+            scope = expanded
+
+    @app.get('/api/library')
+    def library(q: str = '', collection: str = '', tag: str = '', journal: str = '', issue: str = '', year_from: int = 0, year_to: int = 9999, limit: int = 1000, refresh: bool = False):
+        papers = g.items(refresh=refresh)
+        q = q.casefold().strip()
+        scope = collection_scope(collection)
+        selected = [p for p in papers if (scope is None or scope.intersection(p.get('collections', []))) and (not tag or tag in p.get('tags', [])) and (not journal or journal.casefold() in p.get('journal', '').casefold()) and (not q or q in ' '.join([p.get('title', ''), ' '.join(p.get('authors', [])), ' '.join(p.get('tags', []))]).casefold()) and (not p.get('year') or year_from <= p['year'] <= year_to)]
+        if issue:
+            # Detail calls only for the selected journal range. No silent issue filter on summaries.
+            selected = [g.paper(p['key']) for p in selected]
+            selected = [p for p in selected if str(p.get('issue', '')) == issue]
+        selected.sort(key=lambda p: (str(p.get('date') or ''), p['key']), reverse=True)
+        return {'items': selected[:max(1, min(limit, 2000))], 'count': len(selected), 'total': len(papers)}
+
+    @app.get('/api/collections')
+    def collections():
+        return {'collections': g.collections()}
+
+    @app.get('/api/semantic')
+    def semantic(q: str = '', seed_key: str = '', collection: str = '', min_distance: float = 0, max_distance: float = 2, limit: int = 50):
+        papers = g.items()
+        scope = collection_scope(collection)
+        allowed = [p['key'] for p in papers if scope is None or scope.intersection(p.get('collections', []))]
+        if seed_key:
+            check_key(seed_key)
+        result = g.semantic(query=q, seed_key=seed_key, min_distance=min_distance, max_distance=max_distance, limit=min(max(limit, 1), 1000), allowed_keys=allowed)
+        lookup = {p['key']: p for p in papers}
+        result['papers'] = [lookup[x['key']] | {'distance': x.get('distance')} for x in result.get('items', []) if x['key'] in lookup]
+        return result
+
+    @app.post('/api/draw')
+    def draw(params: Draw):
+        if params.mode not in MODES:
+            raise HTTPException(422, '请选择可用的抽卡模式。')
+        if params.mode == 'collection' and not params.collection:
+            raise HTTPException(422, '请先选择一个 Zotero 合集。')
+        if params.min_distance > params.max_distance:
+            raise HTTPException(422, '最小距离不能大于最大距离。')
+        with app.state.draw_lock:
+            papers = g.items()
+            scope = collection_scope(params.collection)
+            if scope is not None:
+                papers = [p for p in papers if scope.intersection(p.get('collections', []))]
+            detail = {}
+            if params.mode in ('distant', 'related'):
+                if not params.query and not params.seed_key:
+                    raise HTTPException(422, '请填写研究主题，或指定一篇种子文献。')
+                if params.mode == 'related' and not params.seed_key:
+                    raise HTTPException(422, '关联抽取需要指定种子文献。')
+                if params.seed_key:
+                    check_key(params.seed_key)
+                allowed = [p['key'] for p in papers if p['key'] not in params.exclude and p['key'] != params.seed_key]
+                # Request the complete filtered population, not a nearest-neighbour top-k.
+                detail = g.semantic(query='' if params.seed_key else params.query, seed_key=params.seed_key, min_distance=params.min_distance, max_distance=params.max_distance, limit=max(1, len(allowed)), allowed_keys=allowed)
+                distances = {x['key']: x['distance'] for x in detail.get('items', [])}
+                papers = [p | {'distance': distances[p['key']]} for p in papers if p['key'] in distances]
+            chosen, count = select_candidate(papers, params.model_copy(update={'collection': ''}), s.last_seen())
+            paper = g.paper(chosen['key'])
+            if 'distance' in chosen:
+                paper['distance'] = chosen['distance']
+            s.event(paper['key'], 'draw', {'mode': params.mode, 'candidates': count, 'distance': chosen.get('distance')})
+            return {'paper': paper, 'candidates': count, 'feedback': s.feedback(paper['key']), 'semantic': {k: v for k, v in detail.items() if k != 'items'}}
+
+    @app.get('/api/papers/{key}')
+    def paper(key: str):
+        check_key(key)
+        value = g.paper(key)
+        s.event(key, 'visit')
+        return {'paper': value, 'feedback': s.feedback(key)}
+
+    @app.get('/api/papers/{key}/evidence')
+    def evidence(key: str):
+        return g.evidence(check_key(key))
+
+    @app.post('/api/papers/{key}/feedback')
+    def feedback(key: str, body: Feedback):
+        check_key(key)
+        value = s.save_feedback(key, body.model_dump(exclude_none=True))
+        s.event(key, 'feedback', {'favorite': value['favorite'], 'read': value['read']})
+        return value
+
+    @app.post('/api/papers/{key}/skip')
+    def skip(key: str):
+        s.event(check_key(key), 'skip')
+        return {'ok': True}
+
+    @app.get('/api/discoveries')
+    def discoveries():
+        return {'history': s.history(), 'feedback': s.feedback(), 'topics': s.topics(), 'reports': s.reports()}
+
+    @app.post('/api/topics')
+    def save_topic(body: Topic):
+        for key in body.keys:
+            check_key(key)
+        return s.save_topic(body.name, body.keys, body.id)
+
+    def run_review(job_id, body):
+        try:
+            s.job_update(job_id, status='running', progress='准备论文材料')
+            cards, failures = [], []
+            papers = [(key, None) for key in dict.fromkeys(body.keys)] + [(str(p.get('external_id') or i), p) for i, p in enumerate(body.external)]
+            for i, (key, external) in enumerate(papers):
+                s.job_update(job_id, progress=f'逐篇速览 {i + 1}/{len(papers)}')
+                try:
+                    if external:
+                        title = str(external.get('title', '未提供标题'))[:1000]
+                        abstract = str(external.get('abstract', ''))[:30000]
+                        key = 'external:' + hashlib.sha256((str(external.get('doi', '')) + title).encode()).hexdigest()[:16]
+                        paper = {'key': key, 'title': title, 'abstract': abstract, 'authors': external.get('authors', [])[:30], 'doi': external.get('doi', ''), 'journal': external.get('journal', ''), 'date': external.get('date', '')}
+                        evidence = {'key': key, 'coverage': 'abstract' if abstract else 'metadata', 'abstract': abstract, 'pages': [], 'total_pages': None, 'warnings': ['外部目录文献，尚未读取全文。'], 'fingerprint': hashlib.sha256(abstract.encode()).hexdigest()}
+                    else:
+                        paper = g.paper(key)
+                        evidence = g.evidence(key)
+                    related, related_warnings = [], []
+                    if not external:
+                        try:
+                            related_hits = g.semantic(seed_key=key, limit=5, allowed_keys=[p['key'] for p in g.items() if p['key'] != key])
+                            lookup = {p['key']: p for p in g.items()}
+                            related = [lookup[h['key']] for h in related_hits.get('items', []) if h['key'] in lookup]
+                        except Exception as exc:
+                            related_warnings.append('本次未能读取库内语义关联：' + str(exc)[:300])
+                    cache_id = hashlib.sha256(json.dumps({'version': 2, 'paper': paper, 'evidence': evidence, 'related': related, 'related_warnings': related_warnings, 'question': body.question, 'ai': a.status()}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+                    card = None if body.refresh else s.cached(cache_id)
+                    if card:
+                        card = card | {'cache_hit': True}
+                    else:
+                        card = a.analyze(paper, evidence, question=body.question, related=related)
+                        card.setdefault('warnings', []).extend(related_warnings)
+                        card['related_papers'] = [{'key': p['key'], 'title': p['title'], 'zotero_uri': p.get('zotero_uri', '')} for p in related]
+                        s.cache(cache_id, card)
+                    cards.append(card)
+                    s.job_update(job_id, result={'cards': cards, 'failures': failures})
+                except Exception as exc:
+                    failure = {'key': key, 'error': str(exc)[:1000]}
+                    if getattr(exc, 'audit', None):
+                        failure['audit'] = exc.audit
+                    failures.append(failure)
+                    s.job_update(job_id, result={'cards': cards, 'failures': failures})
+                    if len(papers) == 1:
+                        raise
+            if not cards:
+                raise AnalysisError('所有论文处理失败。请检查模型或全文读取状态。')
+            if len(papers) > 1:
+                s.job_update(job_id, progress='发现比较维度，再逐维对照、裁决分歧', result={'cards': cards, 'failures': failures})
+                result = a.synthesize(cards, question=body.question)
+                result['cards'] = cards
+            else:
+                result = cards[0]
+            result['failures'] = failures
+            if failures:
+                result.setdefault('warnings', []).append(f'{len(failures)} 篇处理失败，本报告只综合成功的文献。')
+            if cards:
+                total = {}
+                for card in cards:
+                    for bucket, value in (card.get('usage') or {}).items():
+                        if isinstance(value, (int, float)):
+                            total[bucket] = total.get(bucket, 0) + value
+                result['usage_total'] = total
+            report_keys = list(dict.fromkeys(k for card in cards for k in card.get('source_keys', [])))
+            report_id = s.report('batch' if len(papers) > 1 else 'paper', report_keys, result)
+            s.job_update(job_id, status='partial' if failures else 'completed', progress='报告已保存', result={'report_id': report_id, 'report': result})
+        except Exception as exc:
+            current = s.job(job_id)
+            result = current.get('result', {}) if current else {}
+            if getattr(exc, 'audit', None):
+                result['failure_audit'] = exc.audit
+            s.job_update(job_id, status='failed', error=str(exc)[:2000], progress='任务失败，已保留成功结果', result=result)
+        finally:
+            app.state.job_slots.release()
+
+    @app.post('/api/analyze')
+    def analyze(body: AnalyzeRequest):
+        if not body.allow_cloud:
+            raise HTTPException(422, '请先确认将选中文本发送给当前 AI 服务。')
+        if not body.keys and not body.external:
+            raise HTTPException(422, '请至少选择一篇论文。')
+        if len(body.keys) + len(body.external) > 30:
+            raise HTTPException(422, '每批最多分析 30 篇，请分成多个阅读专题。')
+        for key in body.keys:
+            check_key(key)
+        if not a.status().get('ready'):
+            raise HTTPException(503, '当前 AI 配置不可用，请查看连接状态。')
+        if not app.state.job_slots.acquire(blocking=False):
+            raise HTTPException(429, '已有 4 个任务在运行或排队，请等其中一个完成。')
+        try:
+            job_id = s.create_job('batch' if len(body.keys) + len(body.external) > 1 else 'paper')
+            app.state.pool.submit(run_review, job_id, body)
+        except Exception:
+            app.state.job_slots.release()
+            raise
+        return {'job_id': job_id}
+
+    @app.get('/api/jobs')
+    def jobs():
+        return {'jobs': s.jobs()}
+
+    @app.get('/api/jobs/{job_id}')
+    def job(job_id: str):
+        result = s.job(job_id)
+        if not result:
+            raise HTTPException(404, '任务不存在。')
+        return result
+
+    @app.get('/api/reports/{report_id}')
+    def report(report_id: str):
+        result = s.reports(report_id)
+        if not result:
+            raise HTTPException(404, '报告不存在。')
+        return result
+
+    @app.get('/api/reports/{report_id}/markdown', response_class=PlainTextResponse)
+    def download(report_id: str):
+        result = report(report_id)
+        return PlainTextResponse(report_markdown(result), headers={'Content-Disposition': f'attachment; filename="paper-roulette-{report_id}.md"'})
+
+    @app.get('/api/reports/{report_id}/html', response_class=HTMLResponse)
+    def download_html(report_id: str):
+        """Standalone HTML: copy it into OneNote, or print it to PDF."""
+        result = report(report_id)
+        return HTMLResponse(export_module.report_html(result),
+                            headers={'Content-Disposition': f'inline; filename="paper-roulette-{report_id}.html"'})
+
+    @app.get('/api/notes/{paper_key}/export')
+    def export_note(paper_key: str, format: str = 'markdown'):
+        check_key(paper_key)
+        value = g.paper(paper_key)
+        note = s.feedback(paper_key).get('note') or ''
+        if format == 'html':
+            return HTMLResponse(export_module.note_html(value, note))
+        return PlainTextResponse(export_module.note_markdown(value, note),
+                                 headers={'Content-Disposition': f'attachment; filename="{paper_key}-note.md"'})
+
+    @app.delete('/api/history/{event_id}')
+    def delete_event(event_id: str):
+        if not s.delete_event(event_id):
+            raise HTTPException(404, '这条记录已不存在。')
+        return {'ok': True}
+
+    @app.delete('/api/history')
+    def clear_history():
+        removed = s.clear_events(['draw', 'visit', 'skip', 'feedback'])
+        return {'ok': True, 'removed': removed}
+
+    @app.delete('/api/feedback/{paper_key}')
+    def delete_feedback(paper_key: str):
+        check_key(paper_key)
+        if not s.delete_feedback(paper_key):
+            raise HTTPException(404, '没有该文献的收藏或笔记记录。')
+        return {'ok': True}
+
+    @app.delete('/api/topics/{topic_id}')
+    def delete_topic(topic_id: str):
+        if not s.delete_topic(topic_id):
+            raise HTTPException(404, '阅读专题已不存在。')
+        return {'ok': True}
+
+    @app.delete('/api/reports/{report_id}')
+    def delete_report(report_id: str):
+        if not s.delete_report(report_id):
+            raise HTTPException(404, '报告已不存在。')
+        return {'ok': True}
+
+    @app.delete('/api/jobs/{job_id}')
+    def delete_job(job_id: str):
+        if not s.delete_job(job_id):
+            raise HTTPException(404, '任务已不存在。')
+        return {'ok': True}
+
+    @app.post('/api/translate')
+    def translate(body: TranslateRequest):
+        if not body.allow_cloud:
+            raise HTTPException(422, '请先确认将标题和摘要发送给当前 AI 服务。')
+        if not body.items:
+            raise HTTPException(422, '没有需要翻译的条目。')
+        if len(body.items) > 40:
+            raise HTTPException(422, '一次最多翻译 40 条，请分批进行。')
+        if not a.status().get('ready'):
+            raise HTTPException(503, '当前 AI 配置不可用，请查看连接状态。')
+        cleaned, cached_hits = [], {}
+        for item in body.items:
+            ident = str(item.get('external_id') or '')[:120]
+            title = str(item.get('title') or '')[:2000]
+            abstract = str(item.get('abstract') or '')[:4000]
+            if not ident or not (title or abstract):
+                continue
+            cache_id = 'translate:' + hashlib.sha256(json.dumps(
+                {'id': ident, 'title': title, 'abstract': abstract, 'language': body.target_language},
+                ensure_ascii=False).encode()).hexdigest()
+            hit = s.cached(cache_id)
+            if hit:
+                cached_hits[ident] = hit
+            else:
+                cleaned.append({'external_id': ident, 'title': title, 'abstract': abstract})
+        results = list(cached_hits.values())
+        warnings = []
+        if cleaned:
+            try:
+                outcome = a.translate(cleaned, target_language=body.target_language)
+            except AnalysisError as exc:
+                raise HTTPException(503, str(exc))
+            for row in outcome.get('items', []):
+                cache_id = 'translate:' + hashlib.sha256(json.dumps(
+                    {'id': row['external_id'], 'title': next((i['title'] for i in cleaned if i['external_id'] == row['external_id']), ''),
+                     'abstract': next((i['abstract'] for i in cleaned if i['external_id'] == row['external_id']), ''),
+                     'language': body.target_language}, ensure_ascii=False).encode()).hexdigest()
+                s.cache(cache_id, row)
+                results.append(row)
+            warnings = list(outcome.get('warnings', []))
+        order = {item['external_id']: index for index, item in enumerate(body.items)}
+        results.sort(key=lambda row: order.get(row['external_id'], 9999))
+        return {'items': results, 'warnings': warnings, 'cached': len(cached_hits),
+                'model': a.status().get('model', ''), 'provider': a.status().get('provider', '')}
+
+    @app.post('/api/deposit')
+    def deposit_paper(body: DepositRequest):
+        """Put one feed entry into Zotero with a provenance trail."""
+        from .deposit import deposit, DepositError
+        if app.state.demo:
+            raise HTTPException(503, '演示模式不写入 Zotero。关闭 PAPER_ROULETTE_DEMO 后可用。')
+        entry = {'external_id': body.external_id, 'title': body.title, 'journal': body.journal,
+                 'doi': body.doi, 'date': body.date, 'url': body.url, 'abstract': body.abstract,
+                 'source': body.source}
+        subscription = next((x for x in s.subscriptions() if x['id'] == body.subscription), None)
+        source_id = (subscription or {}).get('issn') or (subscription or {}).get('url') or body.source
+        collection_key = body.collection
+        collection_name = ''
+        if not collection_key:
+            journal = body.journal or (subscription or {}).get('name') or '未标注期刊'
+            collection_name = f'期刊动态 · {journal}'
+        try:
+            report = deposit(g, entry, collection_key=collection_key, collection_name=collection_name,
+                             reason=body.reason, translated_title=body.translated_title,
+                             source_id=source_id)
+        except DepositError as exc:
+            raise HTTPException(422, str(exc))
+        except IntegrationError as exc:
+            raise HTTPException(503, '写入 Zotero 失败：' + str(exc)[:400])
+        s.save_pick(entry, kept=1, zotero_key=report.get('item_key', ''))
+        s.event(report.get('item_key', ''), 'deposit',
+                {'journal': body.journal, 'doi': body.doi, 'created': report.get('created', False),
+                 'collection': report.get('collection_key', '')})
+        return report
+
+    @app.get('/api/picks')
+    def picks():
+        return {'picks': s.picks()}
+
+    @app.delete('/api/picks/{external_id}')
+    def delete_pick(external_id: str):
+        with s.db() as db:
+            cursor = db.execute('DELETE FROM picks WHERE id=?', (external_id,))
+        if not cursor.rowcount:
+            raise HTTPException(404, '这条记录不存在。')
+        return {'ok': True}
+
+    @app.get('/api/index/status')
+    def index_status():
+        """Read-only view of the existing semantic index.
+
+        `db status` prints plain text (it has no JSON envelope), so this parses
+        that text rather than pretending it is structured.
+        """
+        try:
+            import subprocess
+            completed = subprocess.run([g.cli, 'db', 'status'], capture_output=True, text=True,
+                                       encoding='utf-8', errors='replace', shell=False, timeout=60,
+                                       env=g._env())
+        except Exception as exc:
+            return {'available': False, 'error': str(exc)[:300]}
+        text = (completed.stdout or '') + (completed.stderr or '')
+        if completed.returncode != 0 and 'Document count' not in text:
+            return {'available': False, 'error': text.strip()[:400] or f'退出码 {completed.returncode}'}
+        info = {'available': True, 'raw': text.strip()}
+        for pattern, field in ((r'Document count:\s*(\d+)', 'documents'),
+                               (r'Collection:\s*(\S+)', 'collection'),
+                               (r'Embedding model:\s*(\S+)', 'model'),
+                               (r'Database path:\s*(.+)', 'path'),
+                               (r'Last update:\s*(.+)', 'last_update'),
+                               (r'Passage chunking:\s*(\S+)', 'chunking')):
+            found = re.search(pattern, text)
+            if found:
+                info[field] = found.group(1).strip()
+        if 'unable to' in text.lower() or 'error' in text.lower():
+            info['warnings'] = ['索引状态输出里含错误信息，请查看原文。']
+        info['running'] = any(job['kind'] == 'reindex' and job['status'] in ('queued', 'running')
+                              for job in s.jobs(50))
+        return info
+
+    def run_reindex(job_id, force):
+        """Run zotero-cli db update in the background and keep its real output."""
+        try:
+            s.job_update(job_id, status='running', progress='正在更新语义索引…')
+            argv = [g.cli, '--json', 'db', 'update', '--fulltext']
+            if force:
+                argv.append('--force-rebuild')
+            import subprocess
+            process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       text=True, encoding='utf-8', errors='replace', shell=False,
+                                       env=g._env())
+            tail = []
+            for line in process.stdout or []:
+                line = line.rstrip()
+                if line:
+                    tail.append(line)
+                    tail = tail[-40:]
+                    s.job_update(job_id, progress='索引更新中… ' + line[:160])
+            code = process.wait()
+            output = '\n'.join(tail)
+            data = None
+            for line in reversed(tail):
+                try:
+                    data = json.loads(line)
+                    break
+                except ValueError:
+                    continue
+            text = str((data or {}).get('data', {}).get('text') or output)
+            indexed = re.search(r'(\d+)\s+indexed', text)
+            errors = re.search(r'(\d+)\s+error', text)
+            result = {'exit_code': code, 'text': text[-4000:],
+                      'indexed': int(indexed[1]) if indexed else None,
+                      'errors': int(errors[1]) if errors else None, 'force': force}
+            if code != 0 or (result['errors'] or 0) > 0:
+                s.job_update(job_id, status='failed', progress='索引更新未完全成功',
+                             error=f'退出码 {code}' + (f'，{result["errors"]} 个错误' if result['errors'] else ''),
+                             result=result)
+            else:
+                s.job_update(job_id, status='completed', progress='索引已更新', result=result)
+        except Exception as exc:
+            s.job_update(job_id, status='failed', error=str(exc)[:1000], progress='索引更新失败')
+
+    @app.post('/api/index/update')
+    def index_update(body: ReindexRequest):
+        """One-click reindex. Long-running: runs as a background job with progress."""
+        if not body.confirm:
+            raise HTTPException(422, '重新索引会调用已有的嵌入服务并可能产生费用，请先确认。')
+        if any(job['kind'] == 'reindex' and job['status'] in ('queued', 'running') for job in s.jobs(50)):
+            raise HTTPException(429, '已有一个索引更新在进行中，请等它结束。')
+        job_id = s.create_job('reindex')
+        app.state.pool.submit(run_reindex, job_id, body.force)
+        return {'job_id': job_id}
+
+    @app.post('/api/journal-review')
+    def journal_review(body: JournalReviewRequest):
+        """Screen a subscribed journal's current catalogue against a question.
+
+        This is the real 'journal quick review': the catalogue comes from the
+        feed, not from whatever happens to already be in the local library.
+        """
+        subscription = next((x for x in s.subscriptions() if x['id'] == body.subscription), None)
+        if not subscription:
+            raise HTTPException(404, '订阅不存在。请先在「期刊动态」里添加这本期刊。')
+        if not body.allow_cloud:
+            raise HTTPException(422, '请先确认将目录标题与摘要发送给当前 AI 服务。')
+        if not a.status().get('ready'):
+            raise HTTPException(503, '当前 AI 配置不可用，请查看连接状态。')
+        try:
+            feed = journals.refresh(subscription, s)
+        except JournalError as exc:
+            raise HTTPException(503, str(exc))
+        items = feed.get('items', [])
+        if body.issue:
+            items = [x for x in items if str(x.get('issue') or '') == body.issue]
+        if body.since:
+            items = [x for x in items if str(x.get('date') or '') >= body.since]
+        if body.until:
+            items = [x for x in items if str(x.get('date') or '') <= body.until]
+        if body.latest:
+            items = items[:max(1, min(body.latest, 60))]
+        if not items:
+            raise HTTPException(404, '筛选后没有条目。请放宽期号或日期范围。')
+        try:
+            outcome = a.screen(items, question=body.question, max_picks=body.max_picks)
+        except AnalysisError as exc:
+            raise HTTPException(503, str(exc))
+        lookup = {x['external_id']: x for x in items}
+        picked = []
+        for row in outcome.get('picks', []):
+            source = lookup.get(row['external_id'])
+            if source:
+                picked.append({**source, 'fit': row['fit'], 'caution': row['caution'],
+                               'rank': row['rank'], 'has_abstract': row['has_abstract']})
+        return {'journal': subscription['name'], 'reviewed': outcome.get('reviewed', len(items)),
+                'catalog_total': len(items), 'dimensions': outcome.get('dimensions', []),
+                'picks': picked, 'rejected_note': outcome.get('rejected_note', ''),
+                'warnings': outcome.get('warnings', []), 'cached_feed': feed.get('cached', False),
+                'model': a.status().get('model', '')}
+
+    @app.get('/api/venues')
+    def venues():
+        """Distinct publication venues in the library, with counts."""
+        papers = g.items()
+        counts = {}
+        for paper in papers:
+            name = (paper.get('journal') or '').strip()
+            if not name:
+                continue
+            entry = counts.setdefault(name, {'name': name, 'count': 0, 'years': [], 'keys': []})
+            entry['count'] += 1
+            entry['keys'].append(paper['key'])
+            year = paper.get('year')
+            if isinstance(year, int):
+                entry['years'].append(year)
+        rows = []
+        for entry in counts.values():
+            years = sorted(set(entry['years']))
+            rows.append({'name': entry['name'], 'count': entry['count'],
+                         'year_from': years[0] if years else None,
+                         'year_to': years[-1] if years else None,
+                         'keys': entry['keys'][:400]})
+        rows.sort(key=lambda row: (-row['count'], row['name']))
+        return {'venues': rows, 'total': len(rows), 'papers_with_venue': sum(r['count'] for r in rows),
+                'library_total': len(papers)}
+
+    @app.post('/api/venues/group')
+    def venues_group(body: GroupRequest):
+        """Let the model propose venue groupings; the user then verifies by hand."""
+        if not body.allow_cloud:
+            raise HTTPException(422, '请先确认将期刊名称列表发送给当前 AI 服务。')
+        if not a.status().get('ready'):
+            raise HTTPException(503, '当前 AI 配置不可用，请查看连接状态。')
+        rows = venues()['venues']
+        names = [row['name'] for row in rows][:200]
+        if not names:
+            raise HTTPException(404, '库里没有期刊或会议名称可归类。')
+        try:
+            outcome = a.group_venues(names, instruction=body.instruction)
+        except AnalysisError as exc:
+            raise HTTPException(503, str(exc))
+        by_name = {row['name']: row for row in rows}
+        groups = []
+        for group in outcome.get('groups', []):
+            members = [by_name[m] for m in group.get('members', []) if m in by_name]
+            if not members:
+                continue
+            groups.append({'label': group.get('label', ''), 'rationale': group.get('rationale', ''),
+                           'members': members,
+                           'count': sum(m['count'] for m in members),
+                           'keys': [k for m in members for k in m['keys']]})
+        grouped = {m for group in groups for m in [x['name'] for x in group['members']]}
+        return {'groups': groups, 'ungrouped': [row for row in rows if row['name'] not in grouped],
+                'model': a.status().get('model', ''), 'warnings': outcome.get('warnings', [])}
+
+    @app.get('/api/subscriptions')
+    def subscriptions():
+        return {'subscriptions': s.subscriptions()}
+
+    @app.post('/api/subscriptions')
+    def subscribe(body: Subscription):
+        if body.url:
+            journals.validate_public_url(body.url)
+        elif not re.fullmatch(r'\d{4}-\d{3}[\dXx]', body.issn):
+            raise HTTPException(422, '请填写 RSS 地址或有效的 ISSN。')
+        return s.subscribe(body.name, body.url, body.issn)
+
+    @app.post('/api/subscriptions/{sub_id}/refresh')
+    def journal_refresh(sub_id: str):
+        sub = next((x for x in s.subscriptions() if x['id'] == sub_id), None)
+        if not sub:
+            raise HTTPException(404, '订阅不存在。')
+        with app.state.lock:
+            lock = app.state.subscription_locks.setdefault(sub_id, threading.Lock())
+        with lock:
+            return journals.refresh(sub, s)
+
+    @app.post('/api/import')
+    def import_paper(body: ImportDOI):
+        if not body.confirm:
+            raise HTTPException(422, '导入会写入 Zotero，请先确认这篇论文。')
+        if not re.fullmatch(r'10\.\d{4,9}/\S+', body.doi):
+            raise HTTPException(422, '请输入有效 DOI。')
+        result = g.import_doi(body.doi)
+        return {'result': result, 'note': '已提交 Zotero。语义索引仍由现有更新工作流维护。'}
+
+    app.mount('/static', StaticFiles(directory=Path(__file__).parent / 'static'), name='static')
+
+    # Library overview + semantic map (own module; mounts /map and /api/map).
+    try:
+        from . import map_routes
+        if demo_mode:
+            from .demo import demo_map_runner
+            map_routes.register(app, g, s, runner=demo_map_runner)
+        else:
+            map_routes.register(app, g, s)
+    except Exception as exc:  # a broken map module must not take the app down
+        app.state.map_error = str(exc)[:400]
+
+    return app
+
+
+app = create_app()

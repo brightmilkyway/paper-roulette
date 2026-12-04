@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>库总览 · 向量空间 · Paper Roulette</title>
+<link rel="stylesheet" href="/static/map.css">
+<script src="/static/map.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="brand-icon">✳</span><span>库总览 · 向量空间<span class="brand-caption">LIBRARY OVERVIEW · SEMANTIC MAP</span></span></div>
+  <div class="top-actions">
+    <span class="pill" id="scope-pill">正在读取文库…</span>
+    <a class="button ghost" href="/#discovery">← 回到 Paper Roulette</a>
+    <button class="button" id="reload">重新计算</button>
+  </div>
+</header>
+
+<div class="notice" id="notice" role="status" hidden></div>
+
+<main class="layout">
+  <section class="panel map-panel">
+    <div class="panel-heading">
+      <div>
+        <p class="eyebrow">CLASSICAL MDS ON COSINE DISTANCE</p>
+        <h1>文献在语义空间里的位置</h1>
+      </div>
+      <div class="map-tools">
+        <label class="field small">着色
+          <select id="color-mode">
+            <option value="cluster">按分区（默认）</option>
+            <option value="collection">按 Zotero 合集</option>
+            <option value="year">按年份渐变</option>
+            <option value="radius">按距离中心</option>
+          </select>
+        </label>
+        <label class="field small">分区数 k
+          <select id="k-select"></select>
+        </label>
+        <button class="button ghost" id="reset-view">重置视图</button>
+      </div>
+    </div>
+
+    <div class="quality" id="quality">
+      <div class="quality-main">
+        <strong id="explained-share">—</strong>
+        <span>的前两维解释比例</span>
+      </div>
+      <p class="quality-note" id="explained-note">正在计算…</p>
+    </div>
+
+    <div class="viewport" id="viewport">
+      <canvas id="canvas" aria-label="文献语义散点图"></canvas>
+      <div class="tooltip" id="tooltip" hidden></div>
+      <div class="viewport-hint">滚轮缩放 · 拖动平移 · 悬停看标题 · 点击选中</div>
+      <div class="axes" aria-hidden="true"><span class="axis-x">MDS 维度 1 →</span><span class="axis-y">MDS 维度 2 →</span></div>
+    </div>
+
+    <p class="caveat">二维投影必然失真：图上相邻的两篇在 1024 维空间里确实更接近，但图上很远的并不等于语义无关，簇的形状与密度也不能按面积读。判读分区时请以右侧代表标题为准。</p>
+  </section>
+
+  <aside class="panel side-panel">
+    <section class="side-block">
+      <div class="panel-heading tight">
+        <h2>分区图例</h2>
+        <span class="tiny-tag" id="cluster-count">—</span>
+      </div>
+      <div id="legend" class="legend"><p class="muted">正在加载…</p></div>
+    </section>
+
+    <section class="side-block list-block">
+      <div class="panel-heading tight">
+        <h2>完整文献列表</h2>
+        <span class="tiny-tag" id="list-count">—</span>
+      </div>
+      <div class="filters">
+        <input id="q" type="search" placeholder="搜索标题、作者、期刊">
+        <div class="filter-row">
+          <select id="filter-collection"><option value="">全部合集</option></select>
+          <select id="filter-cluster"><option value="">全部分区</option></select>
+        </div>
+        <div class="filter-row">
+          <select id="filter-year"><option value="">全部年份</option></select>
+          <label class="check"><input type="checkbox" id="only-unmapped">只看图上没有的</label>
+        </div>
+      </div>
+      <div class="list-head" aria-hidden="true"><span>标题</span><span>年份</span><span>分区</span></div>
+      <div class="list-scroll" id="list-scroll" tabindex="0">
+        <div class="list-spacer" id="list-spacer"><div class="list-rows" id="list-rows"></div></div>
+        <p class="empty" id="list-empty" hidden>没有符合筛选条件的文献。</p>
+      </div>
+    </section>
+
+    <section class="side-block" id="detail-block">
+      <div class="panel-heading tight"><h2>选中的文献</h2></div>
+      <div id="detail"><p class="muted">在图上点一个点，或在列表里点一行。</p></div>
+    </section>
+  </aside>
+</main>
+
+<footer class="foot">
+  <span>坐标来自现存 Chroma 索引（BGE-M3 1024 维）的条目均值向量；本页只读，不写索引、不改 Zotero。</span>
+  <span id="timing"></span>
+</footer>
+</body>
+</html>
