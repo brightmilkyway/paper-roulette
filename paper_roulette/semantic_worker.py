@@ -10,6 +10,8 @@ from pathlib import Path
 import re
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 
 class SemanticError(Exception):
     pass
@@ -28,38 +30,35 @@ def _open_collection(config):
     return client.get_collection(name=config.get("collection_name", "zotero_library"), embedding_function=_NoEmbeddingFunction())
 
 
-def score_vectors(vectors, metadata, ids, query_vectors, allowed_keys, group_id):
-    """Exact full-scan cosine; each item uses its closest pair of chunks."""
+def score_item_vectors(matrix, keys, query_vector):
+    """Cosine distance from a query to each paper's item-level vector.
+
+    The papers are represented by the mean of their chunk vectors, normalised.
+    That is the same representation the library map uses, so the distance this
+    reports and the position on the map describe one geometry rather than two.
+
+    The seed case still uses the seed paper's own chunk vectors: there is no
+    query text to embed, and the seed's chunks are what the user pointed at.
+    """
     import numpy as np
-    q = np.asarray(query_vectors, dtype=np.float32)
-    if q.ndim != 2 or not np.isfinite(q).all() or np.any(np.linalg.norm(q, axis=1) == 0):
+    query = np.asarray(query_vector, dtype=np.float32).reshape(-1)
+    if query.size == 0 or not np.isfinite(query).all():
         raise SemanticError("查询向量无效。")
-    q = q / np.linalg.norm(q, axis=1, keepdims=True)
-    scores = {}
-    for start in range(0, len(ids), 512):
-        rows, keys = [], []
-        for i in range(start, min(start + 512, len(ids))):
-            meta = metadata[i] or {}
-            # Unscoped legacy rows cannot be proven to belong to this library.
-            if "group_id" not in meta or str(meta["group_id"]) != str(group_id):
-                continue
-            key = meta.get("parent_item_key") or meta.get("item_key") or ids[i].split("#")[0]
-            if key not in allowed_keys:
-                continue
-            rows.append(vectors[i])
-            keys.append(key)
-        if not rows:
-            continue
-        matrix = np.asarray(rows, dtype=np.float32)
-        if matrix.ndim != 2 or matrix.shape[1] != q.shape[1] or not np.isfinite(matrix).all():
-            raise SemanticError("现存向量维度或数值无效，不能比较距离。")
-        norms = np.linalg.norm(matrix, axis=1)
-        if np.any(norms == 0):
-            raise SemanticError("索引含零向量，无法计算余弦距离。")
-        distances = np.clip(1 - ((matrix / norms[:, None]) @ q.T).max(axis=1), 0, 2)
-        for key, distance in zip(keys, distances):
-            scores[key] = min(scores.get(key, 2.0), float(distance))
-    return scores
+    norm = float(np.linalg.norm(query))
+    if norm <= 0:
+        raise SemanticError("查询向量无效。")
+    query = query / norm
+    if matrix.ndim != 2 or matrix.shape[0] != len(keys):
+        raise SemanticError("向量与条目数量不一致。")
+    if matrix.shape[1] != query.size:
+        raise SemanticError("现存向量维度与查询向量不一致，不能比较距离。")
+    if not np.isfinite(matrix).all():
+        raise SemanticError("现存向量数值无效，不能比较距离。")
+    norms = np.linalg.norm(matrix, axis=1)
+    if np.any(norms == 0):
+        raise SemanticError("索引含零向量，无法计算余弦距离。")
+    distances = np.clip(1.0 - (matrix / norms[:, None]) @ query, 0.0, 2.0)
+    return {key: float(distance) for key, distance in zip(keys, distances)}
 
 
 def run(payload):
@@ -105,12 +104,59 @@ def run(payload):
                 available=True, collection=collection.name)
     if status_only:
         return base
+
+    if payload.get("encode_query_only"):
+        # Only the query's embedding is needed. The embedding service and its
+        # package live in the tool Python, so this runs here and the caller
+        # caches the result. The index is not read at all.
+        from vector_source import encode_matrix
+        query_text = payload.get("query", "").strip()
+        if not query_text:
+            raise SemanticError("语义查询需要主题。")
+        from zotero_mcp.embeddings.registry import create_embedding_function, merge_env_config
+        model = config.get("embedding_model")
+        if not model or model == "default":
+            raise SemanticError("未明确配置现有嵌入服务，拒绝下载或新增默认模型。")
+        function = create_embedding_function(model, merge_env_config(model, config.get("embedding_config", {})))
+        vector = function.embed_query_text(query_text) if hasattr(function, "embed_query_text") else function([query_text])[0]
+        import numpy as np
+        vector = np.asarray(vector, dtype=np.float32).reshape(1, -1)
+        return {**base, "query_vector": encode_matrix(vector),
+                "query_dimensions": int(vector.shape[1])}
+
+    # One vector per paper: the mean of its chunk vectors, normalised. This is
+    # the representation the library map uses, so the distance reported here
+    # and the position on the map describe one geometry.
+    from vector_source import aggregate_item_vectors
+    item_keys, item_matrix, _spreads, vector_stats = aggregate_item_vectors(
+        collection, sorted(indexed), group_id)
+    keep = {key: index for index, key in enumerate(item_keys)}
+    base.update(indexed_items=len(item_keys), index_items=vector_stats["index_items"],
+                index_chunks=vector_stats["chunks"], index_total_items=vector_stats["index_total"],
+                unknown_group_rows=vector_stats["unknown_group_rows"],
+                foreign_group_rows=vector_stats["foreign_group_rows"],
+                missing_from_index=vector_stats["missing_from_index"])
+    base["coverage"] = len(item_keys) / len(allowed) if allowed else 0.0
+    if not item_keys:
+        raise SemanticError("现存索引中没有属于该文库的条目向量。")
+
+    if payload.get("include_vectors"):
+        # The caller only wants the vectors, so it can cache them and score
+        # locally; no query is needed here.
+        from vector_source import encode_matrix
+        return {**base, "vectors": encode_matrix(item_matrix),
+                "vector_keys": list(item_keys),
+                "dimensions": int(item_matrix.shape[1]) if item_matrix.size else 0}
+
     if payload.get("seed_key"):
         seed = payload["seed_key"]
-        if seed not in scoped:
+        if seed not in keep:
             raise SemanticError("种子条目不在当前文库的现存索引中。")
-        query_vectors = [vectors[i] for i in scoped[seed]]
+        # The seed points at its own paper; its distance to itself is zero, so
+        # the comparison is against every other paper.
+        query_vector = item_matrix[keep[seed]]
         source = "existing_seed_embeddings"
+        exclude = {seed}
     else:
         # Deliberately avoid create_semantic_search/ChromaClient: constructors
         # can create/delete collections on model mismatch.
@@ -120,15 +166,21 @@ def run(payload):
             raise SemanticError("未明确配置现有嵌入服务，拒绝下载或新增默认模型。")
         function = create_embedding_function(model, merge_env_config(model, config.get("embedding_config", {})))
         query = payload.get("query", "").strip()
-        query_vectors = [function.embed_query_text(query) if hasattr(function, "embed_query_text") else function([query])[0]]
+        if not query:
+            raise SemanticError("语义查询需要主题或种子条目其中一项。")
+        query_vector = function.embed_query_text(query) if hasattr(function, "embed_query_text") else function([query])[0]
         source = "configured_query_embedding"
-    scores = score_vectors(vectors, metadata, ids, query_vectors, indexed, group_id)
+        exclude = set()
+
+
+    all_scores = score_item_vectors(item_matrix, item_keys, query_vector)
+    scores = {key: value for key, value in all_scores.items() if key not in exclude}
     low, high = payload.get("min_distance", 0), payload.get("max_distance", 2)
     hits = sorted(({"key": key, "distance": distance} for key, distance in scores.items()
-                   if low <= distance <= high and key != payload.get("seed_key")), key=lambda row: (row["distance"], row["key"]))
+                   if low <= distance <= high), key=lambda row: (row["distance"], row["key"]))
     result = {**base, "items": hits[:payload.get("limit", 100)], "matched_items": len(hits), "scored_items": len(scores),
               "min_distance": low, "max_distance": high, "query_source": source,
-              "aggregation": "minimum_cosine_distance_across_chunk_pairs", "full_candidate_scan": True}
+              "aggregation": "cosine_distance_to_item_mean_vector", "full_candidate_scan": True}
     # The two tails of the same distribution. Drawing from a tail rather than
     # from its single extreme keeps the draw a chance encounter instead of a
     # search: the most similar paper is always the same one, so returning it

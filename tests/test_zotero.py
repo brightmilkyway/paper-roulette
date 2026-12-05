@@ -211,11 +211,29 @@ def test_semantic_cross_library_keys_rejected():
             ZoteroGateway().semantic(seed_key=KEY, allowed_keys=["ZZZZ1234"])
 
 
-def test_vector_scoring_full_pool_and_chunk_minimum():
+def test_item_vector_scoring_is_cosine_to_the_query():
+    """Scoring is the cosine distance from the query to each paper's vector.
+
+    The papers are represented by the mean of their chunk vectors, the same
+    representation the library map uses, so the distance reported here and the
+    position on the map describe one geometry.
+    """
     pytest.importorskip("numpy")
-    from paper_roulette.semantic_worker import score_vectors
-    keys = ["AAAA1234", "BBBB1234", "CCCC1234", "AAAA1234", "DDDD1234"]
-    scores = score_vectors([[1, 0], [-1, 0], [0, 1], [0.8, 0.2], [1, 0]],
-                           [{"item_key": k, "group_id": 0 if i < 4 else 42} for i, k in enumerate(keys)],
-                           [f"{k}#{i}" for i, k in enumerate(keys)], [[1, 0]], set(keys), 0)
-    assert scores == {"AAAA1234": 0.0, "BBBB1234": 2.0, "CCCC1234": 1.0}
+    import numpy as np
+    from paper_roulette.semantic_worker import score_item_vectors
+    matrix = np.asarray([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]], dtype=np.float32)
+    keys = ["AAAA1234", "BBBB1234", "CCCC1234"]
+    scores = score_item_vectors(matrix, keys, [1.0, 0.0])
+    assert scores["AAAA1234"] == pytest.approx(0.0, abs=1e-6)
+    assert scores["BBBB1234"] == pytest.approx(1.0, abs=1e-6)
+    assert scores["CCCC1234"] == pytest.approx(2.0, abs=1e-6)
+
+
+def test_item_vector_scoring_rejects_a_mismatched_matrix():
+    pytest.importorskip("numpy")
+    import numpy as np
+    from paper_roulette.semantic_worker import score_item_vectors
+    with pytest.raises(Exception):
+        score_item_vectors(np.zeros((2, 3), dtype=np.float32), ["AAAA1234"], [1.0, 0.0])
+    with pytest.raises(Exception):
+        score_item_vectors(np.zeros((2, 2), dtype=np.float32), ["AAAA1234"], [0.0, 0.0])
