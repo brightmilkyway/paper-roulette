@@ -126,6 +126,13 @@ class ZoteroGateway:
         self.timeout = timeout
         self._cache = {}
         self._lock = threading.RLock()
+        # Listing the library costs about three seconds of process startup
+        # whatever it returns, and the list only changes when the user changes
+        # their library, so it is worth keeping between runs of the app.
+        root = os.environ.get("PAPER_ROULETTE_DATA_DIR")
+        base = Path(root) if root else Path(__file__).resolve().parents[1] / "runtime-data"
+        from .library_cache import LibraryCache
+        self._disk = LibraryCache(base / "library-items.json")
 
     def _env(self):
         env = dict(os.environ)
@@ -164,14 +171,40 @@ class ZoteroGateway:
         if scope and (scope.get("type"), str(scope.get("id"))) != (self.library["type"], str(self.library["id"])):
             raise IntegrationError("Zotero 返回了其他文库的条目，已拒绝混用 key。", "library_mismatch")
 
-    def _cached(self, name, refresh, load):
+    def _cached(self, name, refresh, load, *, disk_key=None):
+        """A value held in memory for a minute, and optionally on disk longer.
+
+        `disk_key` names the stored value and has to include whatever
+        distinguishes one library from another, because the file outlives the
+        process that wrote it.
+        """
+        from .library_cache import library_fingerprint
         with self._lock:
             cached = self._cache.get(name)
             if not refresh and cached and time.monotonic() - cached[0] < 60:
                 return copy.deepcopy(cached[1])
+            if not refresh and disk_key:
+                stored = self._disk.get(disk_key, fingerprint=library_fingerprint())
+                if stored:
+                    # A disk hit is remembered in memory too, so the rest of
+                    # this process is answered without touching the file.
+                    self._cache[name] = (time.monotonic(), stored)
+                    return copy.deepcopy(stored)
             value = load()
             self._cache[name] = (time.monotonic(), value)
+            if disk_key:
+                self._disk.put(disk_key, value, fingerprint=library_fingerprint())
             return copy.deepcopy(value)
+
+    def library_cache_status(self) -> dict:
+        """What the disk cache holds, for the status panel."""
+        return self._disk.describe()
+
+    def forget_library(self) -> None:
+        """Drop the cached library list, in memory and on disk."""
+        with self._lock:
+            self._cache.pop("items", None)
+        self._disk.clear()
 
     def items(self, refresh=False):
         def load():
@@ -192,7 +225,8 @@ class ZoteroGateway:
             if len({r["key"] for r in result}) != len(result):
                 raise IntegrationError("文库列表含重复 key。", "incomplete_library")
             return result
-        return self._cached("items", refresh, load)
+        scope = "%s/%s" % (self.library["type"], self.library["id"])
+        return self._cached("items", refresh, load, disk_key=scope)
 
     def collections(self, refresh=False):
         def load():
