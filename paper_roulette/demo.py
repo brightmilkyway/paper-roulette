@@ -494,6 +494,44 @@ class DemoGateway:
             "query_source": "demo_synthetic",
         }
 
+    def semantic_tails(self, query: str, tail: int = 5, allowed_keys: list | None = None,
+                       limit: int = 1000) -> dict:
+        """Both ends of the distance ordering, for the demo library.
+
+        Without this the "similar and dissimilar" draw fails in demo mode,
+        which is the mode a first-time user actually sees. The distances are
+        the same deterministic hash the demo's other semantic search uses, so
+        they are reproducible and clearly labelled as synthetic.
+        """
+        if not isinstance(query, str) or not query.strip() or len(query) > 20000:
+            raise IntegrationError("请先写下一个想法或词组。")
+        library_keys = {paper["key"] for paper in DEMO_PAPERS}
+        allowed = library_keys if allowed_keys is None else {str(k) for k in allowed_keys}
+        if allowed - library_keys:
+            raise IntegrationError("候选 key 不在当前文库，已拒绝跨库混用。", "library_mismatch")
+        anchor = query.strip()
+        scored = []
+        for key in sorted(allowed):
+            distance = 0.05 + 0.90 * _stable_unit(f"{anchor}|{key}")
+            scored.append({"key": key, "distance": round(distance, 6)})
+        scored.sort(key=lambda row: (row["distance"], row["key"]))
+        size = int(max(1, min(int(tail), max(1, len(scored)))))
+        return {
+            "items": scored[:max(1, min(int(limit), len(scored)))],
+            "similar_tail": scored[:size],
+            "dissimilar_tail": list(reversed(scored[-size:])),
+            "scored_items": len(scored),
+            "matched_items": len(scored),
+            "closest_distance": round(float(scored[0]["distance"]), 6) if scored else None,
+            "farthest_distance": round(float(scored[-1]["distance"]), 6) if scored else None,
+            "tail_size": size,
+            "query_source": "demo_synthetic",
+            "vector_source": "demo_synthetic",
+            "aggregation": "cosine_distance_to_item_mean_vector",
+            "full_candidate_scan": True,
+            "warnings": ["演示模式：距离由条目 key 的哈希确定性生成，不反映真实语义相似度。"],
+        }
+
     def status(self) -> dict:
         return {
             "available": True,
