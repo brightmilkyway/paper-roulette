@@ -34,9 +34,13 @@ import numpy as np
 class VectorCache:
     """Item vectors on disk and in memory, query vectors in memory."""
 
-    def __init__(self, path, *, max_query_vectors: int = 64, max_item_sets: int = 4):
+    def __init__(self, path, *, max_query_vectors: int = 64, max_item_sets: int = 4,
+                 max_disk_sets: int = 0):
         self.path = Path(path)
         self.max_query_vectors = int(max_query_vectors)
+        #: How many candidate sets are kept on disk. Zero means the same
+        #: limit as the in-memory layer.
+        self.max_disk_sets = int(max_disk_sets) if max_disk_sets else int(max_item_sets)
         self.max_item_sets = int(max_item_sets)
         self._queries: dict[str, np.ndarray] = {}
         self._items: dict[str, tuple[list[str], np.ndarray]] = {}
@@ -134,6 +138,29 @@ class VectorCache:
             # A cache that cannot be written is a performance problem, not a
             # failure: the caller falls back to reading the index.
             return
+        self._prune_disk()
+
+    def _prune_disk(self) -> None:
+        """Keep only the most recent candidate sets on disk.
+
+        The candidate set changes with every collection scope, and each file
+        is a few megabytes, so without this the directory grows without bound.
+        Only files this cache wrote are considered.
+        """
+        pattern = self.path.stem + "-*.npz"
+        try:
+            files = [path for path in self.path.parent.glob(pattern) if path.is_file()]
+        except OSError:
+            return
+        if len(files) <= self.max_disk_sets:
+            return
+        files.sort(key=lambda path: path.stat().st_mtime if path.exists() else 0)
+        for path in files[:len(files) - self.max_disk_sets]:
+            for candidate in (path, path.with_suffix(".keys")):
+                try:
+                    candidate.unlink()
+                except OSError:
+                    pass
 
     def clear(self) -> None:
         """Forget everything: the vectors on disk and the ones in memory."""
