@@ -296,10 +296,10 @@ class ZoteroGateway:
     def _vector_cache(self):
         """The cache of item vectors and query vectors, created on first use.
 
-        Reading every chunk vector out of the index takes about eight seconds
-        and encoding a query is a network call. Both are worth avoiding the
-        second time, so the item vectors live on disk and the query vectors
-        live in memory.
+        Reading every chunk vector out of the index takes about eleven
+        seconds and encoding a query is a network call. Both are worth
+        avoiding the second time, so the item vectors live on disk and the
+        query vectors live in memory.
         """
         cache = getattr(self, "_vector_cache_instance", None)
         if cache is None:
@@ -310,17 +310,26 @@ class ZoteroGateway:
             self._vector_cache_instance = cache
         return cache
 
-    def _item_vectors(self, allowed, library_keys):
-        """The item-level vectors for these candidates, from cache or index."""
+    def _item_vectors(self, allowed):
+        """The item-level vectors for these candidates, from cache or index.
+
+        The cache is keyed by the candidate set *and* the state of the index.
+        When the index changes -- a new paper, a rebuilt collection -- the
+        fingerprint changes with it, so the cached vectors are dropped
+        instead of being compared against a library they no longer describe.
+        """
         import numpy as np
-        from .vector_source import decode_matrix
+        from .vector_source import decode_matrix, index_state
+
         cache = self._vector_cache()
-        signature = cache.signature(sorted(allowed), len(allowed))
-        hit = cache.get(sorted(allowed), signature)
+        candidates = sorted(str(key) for key in allowed)
+        state = index_state()
+        signature = cache.signature(candidates, state if state is not None else "unknown")
+        hit = cache.get(candidates, signature)
         if hit is not None:
-            keys, matrix = hit
+            matrix, keys = hit
             return keys, matrix, "cache"
-        payload = dict(operation="map", library=self.library, allowed_keys=sorted(allowed),
+        payload = dict(operation="map", library=self.library, allowed_keys=candidates,
                        query="", seed_key="", min_distance=0.0, max_distance=2.0,
                        limit=1, tail=0, include_vectors=True)
         raw = self._run_json([self.tool_python, str(Path(__file__).with_name("semantic_worker.py"))],
@@ -356,6 +365,32 @@ class ZoteroGateway:
         cache.put_query(query, vector)
         return vector, "network"
 
+    def _score_locally(self, matrix, keys, query_vector):
+        """Cosine distance from the query to every paper's item vector.
+
+        The papers are represented by the mean of their chunk vectors, the
+        same representation the library map uses, so the distance reported
+        here and the position on the map describe one geometry.
+        """
+        import numpy as np
+        data = np.asarray(matrix, dtype=np.float32)
+        query = np.asarray(query_vector, dtype=np.float32).reshape(-1)
+        if query.size == 0 or not np.isfinite(query).all():
+            raise IntegrationError("查询向量无效。")
+        if data.ndim != 2 or data.shape[0] != len(keys):
+            raise IntegrationError("向量与条目数量不一致。")
+        if data.shape[1] != query.size:
+            raise IntegrationError("现存向量维度与查询向量不一致，不能比较距离。")
+        if not np.isfinite(data).all():
+            raise IntegrationError("现存向量数值无效，不能比较距离。")
+        norms = np.linalg.norm(data, axis=1)
+        if np.any(norms == 0):
+            raise IntegrationError("索引含零向量，无法计算余弦距离。")
+        unit_query = query / float(np.linalg.norm(query))
+        distances = np.clip(1.0 - (data / norms[:, None]) @ unit_query, 0.0, 2.0)
+        return [{"key": key, "distance": float(distance)}
+                for key, distance in zip(keys, distances)]
+
     def semantic(self, query="", seed_key="", min_distance=0.0, max_distance=2.0, limit=100, allowed_keys=None):
         if not isinstance(query, str) or len(query) > 20000:
             raise IntegrationError("语义查询无效或过长。")
@@ -373,8 +408,37 @@ class ZoteroGateway:
         allowed = library_keys if allowed_keys is None else {_key(k) for k in allowed_keys}
         if allowed - library_keys:
             raise IntegrationError("候选 key 不在当前文库，已拒绝跨库混用。", "library_mismatch")
-        payload = dict(query=query, seed_key=seed_key, min_distance=min_distance, max_distance=max_distance, limit=limit, allowed_keys=sorted(allowed), library=self.library)
-        return self._run_json([self.tool_python, str(Path(__file__).with_name("semantic_worker.py"))], input_text=json.dumps(payload))
+        if not allowed:
+            raise IntegrationError("当前范围内没有可比较的文献。")
+        # Score locally when the vectors are already here: the item vectors
+        # are cached on disk and the query's own embedding in memory, so a
+        # repeat question costs no network call and no index read.
+        try:
+            keys, matrix, vector_source = self._item_vectors(allowed)
+            if seed_key:
+                # A seed points at its own paper; its distance to itself is
+                # zero, so it is excluded from the comparison.
+                query_vector = matrix[[k for k in keys].index(seed_key)] if seed_key in keys else None
+                if query_vector is None:
+                    raise IntegrationError("种子条目不在当前文库的现存索引中。")
+                query_source = "existing_seed_embeddings"
+            else:
+                query_vector, query_source = self._query_vector(query.strip())
+            rows = self._score_locally(matrix, keys, query_vector)
+            rows = [row for row in rows if row["key"] != seed_key]
+            rows = [row for row in rows if min_distance <= row["distance"] <= max_distance]
+            rows.sort(key=lambda row: (row["distance"], row["key"]))
+            return {"items": rows[:limit], "scored_items": len(rows),
+                    "matched_items": len(rows),
+                    "min_distance": min_distance, "max_distance": max_distance,
+                    "query_source": query_source, "vector_source": vector_source,
+                    "aggregation": "cosine_distance_to_item_mean_vector",
+                    "full_candidate_scan": True,
+                    "warnings": ["距离基于每篇文献的条目级均值向量，与库总览页的几何一致。"]}
+        except Exception as exc:
+            if isinstance(exc, IntegrationError):
+                raise
+            raise IntegrationError("语义比较不可用：%s" % str(exc)[:200]) from exc
 
     def semantic_tails(self, query, tail=5, allowed_keys=None, limit=1000):
         """Score every candidate against a query and return both tails.
@@ -398,17 +462,9 @@ class ZoteroGateway:
         # are cached on disk and the query's own embedding in memory, so a
         # repeat question costs no network call and no index read.
         try:
-            keys, matrix, vector_source = self._item_vectors(allowed, library_keys)
+            keys, matrix, vector_source = self._item_vectors(allowed)
             query_vector, query_source = self._query_vector(query.strip())
-            from .vector_source import decode_matrix  # noqa: F401  (kept for the shape contract)
-            import numpy as np
-            unit = matrix / np.linalg.norm(matrix, axis=1, keepdims=True)
-            norm = float(np.linalg.norm(query_vector))
-            if norm <= 0:
-                raise IntegrationError("查询向量无效。")
-            distances = np.clip(1.0 - unit @ (query_vector / norm), 0.0, 2.0)
-            rows = [{"key": key, "distance": float(distance)}
-                    for key, distance in zip(keys, distances)]
+            rows = self._score_locally(matrix, keys, query_vector)
             rows.sort(key=lambda row: (row["distance"], row["key"]))
             tail = int(max(1, min(tail, max(1, len(rows)))))
             return {"items": rows[:limit], "similar_tail": rows[:tail],

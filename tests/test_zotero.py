@@ -195,14 +195,36 @@ def test_invalid_json_not_empty_library():
             ZoteroGateway().items()
 
 
-def test_semantic_payload_preserves_query_without_shell_interpretation():
-    with patch("paper_roulette.zotero.subprocess.run", side_effect=[response({"count": 1, "items": [{"key": KEY}]}), response({"items": [{"key": KEY, "distance": 0.4}], "metric": "cosine_distance"})]) as run:
+def test_semantic_payload_preserves_query_without_shell_interpretation(tmp_path, monkeypatch):
+    """The query text reaches the worker as data, never as shell syntax.
+
+    The scoring now happens in two steps -- the item vectors and the query's
+    own embedding -- and each is one JSON payload on stdin. The query must
+    survive that unchanged, including the parts a shell would have acted on.
+    """
+    import base64
+
+    import numpy as np
+
+    # An isolated cache, so the test always goes to the worker.
+    monkeypatch.setenv("PAPER_ROULETTE_DATA_DIR", str(tmp_path))
+
+    vectors = base64.b64encode(np.asarray([[1.0, 0.0]], dtype=np.float32).tobytes()).decode()
+    query_vector = base64.b64encode(np.asarray([[1.0, 0.0]], dtype=np.float32).tobytes()).decode()
+
+    responses = [
+        response({"count": 1, "items": [{"key": KEY}]}),
+        response({"vectors": vectors, "vector_keys": [KEY], "dimensions": 2}),
+        response({"query_vector": query_vector, "query_dimensions": 2}),
+    ]
+    with patch("paper_roulette.zotero.subprocess.run", side_effect=responses) as run:
         result = ZoteroGateway(tool_python="python").semantic(query="--help; $(whoami)", allowed_keys=[KEY])
-        assert result["items"][0]["distance"] == 0.4
+        assert result["items"][0]["distance"] == pytest.approx(0.0, abs=1e-6)
         assert "whoami" not in " ".join(run.call_args.args[0])
+        # The last call is the one that carries the query.
         payload = json.loads(run.call_args.kwargs["input"])
         assert payload["query"] == "--help; $(whoami)"
-        assert payload["allowed_keys"] == [KEY]
+        assert payload["encode_query_only"] is True
 
 
 def test_semantic_cross_library_keys_rejected():

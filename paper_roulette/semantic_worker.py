@@ -61,27 +61,66 @@ def score_item_vectors(matrix, keys, query_vector):
     return {key: float(distance) for key, distance in zip(keys, distances)}
 
 
-def run(payload):
-    import numpy as np
-    config_path = Path(os.environ.get("PAPER_ROULETTE_SEMANTIC_CONFIG") or Path.home() / ".config/zotero-mcp/config.json")
-    config = json.loads(config_path.read_text(encoding="utf-8")).get("semantic_search", {})
-    collection = _open_collection(config)
-    library = payload["library"]
-    group_id = library["id"] if library["type"] == "group" else 0
-    allowed = set(payload.get("allowed_keys", []))
+def _embed_query(config, query_text):
+    """Encode one query text into a vector.
+
+    The embedding service and its package live in the tool Python, so this
+    can only run here. Deliberately avoids create_semantic_search and
+    ChromaClient: those constructors can create or delete collections on a
+    model mismatch.
+    """
+    from zotero_mcp.embeddings.registry import create_embedding_function, merge_env_config
+    model = config.get("embedding_model")
+    if not model or model == "default":
+        raise SemanticError("未明确配置现有嵌入服务，拒绝下载或新增默认模型。")
+    function = create_embedding_function(model, merge_env_config(model, config.get("embedding_config", {})))
+    vector = function.embed_query_text(query_text) if hasattr(function, "embed_query_text") else function([query_text])[0]
+    return vector
+
+
+def _read_index(collection, want_vectors):
+    """Read the whole index once: the ids, the metadata and (optionally) the vectors."""
     ids, metadata, vectors = [], [], []
     count = collection.count()
-    status_only = payload.get("operation") == "status"
     for offset in range(0, count, 512):
-        batch = collection.get(offset=offset, limit=512, include=["metadatas"] if status_only else ["embeddings", "metadatas"])
+        include = ["embeddings", "metadatas"] if want_vectors else ["metadatas"]
+        batch = collection.get(offset=offset, limit=512, include=include)
         ids.extend(batch["ids"])
         metadata.extend(batch["metadatas"])
-        if not status_only:
+        if want_vectors:
             if batch.get("embeddings") is None:
                 raise SemanticError("现有索引未返回 embedding。")
             vectors.extend(batch["embeddings"])
     if len(ids) != count or len(set(ids)) != count or collection.count() != count:
         raise SemanticError("读取期间索引发生变化，不能声称完整候选评分。请稍后重试。")
+    return ids, metadata, vectors, count
+
+
+def run(payload):
+    import numpy as np
+    config_path = Path(os.environ.get("PAPER_ROULETTE_SEMANTIC_CONFIG") or Path.home() / ".config/zotero-mcp/config.json")
+    config = json.loads(config_path.read_text(encoding="utf-8")).get("semantic_search", {})
+
+    # The query's own embedding does not need the index at all. Reading it
+    # anyway would cost several seconds for 11,000 chunk vectors that this
+    # branch never looks at, so the collection is not even opened.
+    if payload.get("encode_query_only"):
+        from vector_source import encode_matrix
+        query_text = payload.get("query", "").strip()
+        if not query_text:
+            raise SemanticError("语义查询需要主题。")
+        vector = np.asarray(_embed_query(config, query_text), dtype=np.float32).reshape(1, -1)
+        return {"query_vector": encode_matrix(vector),
+                "query_dimensions": int(vector.shape[1]),
+                "query_source": "configured_query_embedding",
+                "index_read": False}
+
+    collection = _open_collection(config)
+    library = payload["library"]
+    group_id = library["id"] if library["type"] == "group" else 0
+    allowed = set(payload.get("allowed_keys", []))
+    status_only = payload.get("operation") == "status"
+    ids, metadata, vectors, count = _read_index(collection, want_vectors=not status_only)
     scoped = {}
     unknown = 0
     for i, (identifier, meta) in enumerate(zip(ids, metadata)):
@@ -105,31 +144,15 @@ def run(payload):
     if status_only:
         return base
 
-    if payload.get("encode_query_only"):
-        # Only the query's embedding is needed. The embedding service and its
-        # package live in the tool Python, so this runs here and the caller
-        # caches the result. The index is not read at all.
-        from vector_source import encode_matrix
-        query_text = payload.get("query", "").strip()
-        if not query_text:
-            raise SemanticError("语义查询需要主题。")
-        from zotero_mcp.embeddings.registry import create_embedding_function, merge_env_config
-        model = config.get("embedding_model")
-        if not model or model == "default":
-            raise SemanticError("未明确配置现有嵌入服务，拒绝下载或新增默认模型。")
-        function = create_embedding_function(model, merge_env_config(model, config.get("embedding_config", {})))
-        vector = function.embed_query_text(query_text) if hasattr(function, "embed_query_text") else function([query_text])[0]
-        import numpy as np
-        vector = np.asarray(vector, dtype=np.float32).reshape(1, -1)
-        return {**base, "query_vector": encode_matrix(vector),
-                "query_dimensions": int(vector.shape[1])}
-
     # One vector per paper: the mean of its chunk vectors, normalised. This is
     # the representation the library map uses, so the distance reported here
     # and the position on the map describe one geometry.
-    from vector_source import aggregate_item_vectors
-    item_keys, item_matrix, _spreads, vector_stats = aggregate_item_vectors(
-        collection, sorted(indexed), group_id)
+    #
+    # The chunk vectors were already read above, so they are aggregated from
+    # that read instead of being fetched a second time.
+    from vector_source import aggregate_vectors
+    item_keys, item_matrix, _spreads, vector_stats = aggregate_vectors(
+        vectors, metadata, ids, sorted(indexed), group_id)
     keep = {key: index for index, key in enumerate(item_keys)}
     base.update(indexed_items=len(item_keys), index_items=vector_stats["index_items"],
                 index_chunks=vector_stats["chunks"], index_total_items=vector_stats["index_total"],
@@ -158,17 +181,10 @@ def run(payload):
         source = "existing_seed_embeddings"
         exclude = {seed}
     else:
-        # Deliberately avoid create_semantic_search/ChromaClient: constructors
-        # can create/delete collections on model mismatch.
-        from zotero_mcp.embeddings.registry import create_embedding_function, merge_env_config
-        model = config.get("embedding_model")
-        if not model or model == "default":
-            raise SemanticError("未明确配置现有嵌入服务，拒绝下载或新增默认模型。")
-        function = create_embedding_function(model, merge_env_config(model, config.get("embedding_config", {})))
         query = payload.get("query", "").strip()
         if not query:
             raise SemanticError("语义查询需要主题或种子条目其中一项。")
-        query_vector = function.embed_query_text(query) if hasattr(function, "embed_query_text") else function([query])[0]
+        query_vector = _embed_query(config, query)
         source = "configured_query_embedding"
         exclude = set()
 
