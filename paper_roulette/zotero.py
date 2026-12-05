@@ -293,6 +293,69 @@ class ZoteroGateway:
         result["fingerprint"] = hashlib.sha256(json.dumps({"library": self.library, "evidence": result}, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
         return result
 
+    def _vector_cache(self):
+        """The cache of item vectors and query vectors, created on first use.
+
+        Reading every chunk vector out of the index takes about eight seconds
+        and encoding a query is a network call. Both are worth avoiding the
+        second time, so the item vectors live on disk and the query vectors
+        live in memory.
+        """
+        cache = getattr(self, "_vector_cache_instance", None)
+        if cache is None:
+            from .vector_cache import VectorCache
+            root = os.environ.get("PAPER_ROULETTE_DATA_DIR")
+            base = Path(root) if root else Path(__file__).resolve().parents[1] / "runtime-data"
+            cache = VectorCache(base / "item-vectors.bin")
+            self._vector_cache_instance = cache
+        return cache
+
+    def _item_vectors(self, allowed, library_keys):
+        """The item-level vectors for these candidates, from cache or index."""
+        import numpy as np
+        from .vector_source import decode_matrix
+        cache = self._vector_cache()
+        signature = cache.signature(sorted(allowed), len(allowed))
+        hit = cache.get(sorted(allowed), signature)
+        if hit is not None:
+            keys, matrix = hit
+            return keys, matrix, "cache"
+        payload = dict(operation="map", library=self.library, allowed_keys=sorted(allowed),
+                       query="", seed_key="", min_distance=0.0, max_distance=2.0,
+                       limit=1, tail=0, include_vectors=True)
+        raw = self._run_json([self.tool_python, str(Path(__file__).with_name("semantic_worker.py"))],
+                              input_text=json.dumps(payload))
+        vectors = raw.get("vectors")
+        if not vectors:
+            raise IntegrationError("未能读取语义向量。")
+        keys = [str(k) for k in raw.get("vector_keys") or []]
+        matrix = decode_matrix(vectors, int(raw.get("dimensions") or 0))
+        if len(keys) != matrix.shape[0]:
+            raise IntegrationError("向量与条目数量不一致。")
+        cache.put(keys, matrix, signature)
+        return keys, matrix, "index"
+
+    def _query_vector(self, query):
+        """The embedding of the query text, cached by the text itself."""
+        import numpy as np
+        cache = self._vector_cache()
+        hit = cache.get_query(query)
+        if hit is not None:
+            return np.asarray(hit, dtype=np.float32), "cache"
+        # The embedding service and its package live in the tool Python, so
+        # the encoding is done there and the result comes back over the pipe.
+        payload = dict(operation="map", library=self.library, allowed_keys=[],
+                       encode_query_only=True, query=query)
+        raw = self._run_json([self.tool_python, str(Path(__file__).with_name("semantic_worker.py"))],
+                              input_text=json.dumps(payload))
+        encoded = raw.get("query_vector")
+        if not encoded:
+            raise IntegrationError("未能编码查询文本。")
+        from .vector_source import decode_matrix
+        vector = decode_matrix(encoded, int(raw.get("query_dimensions") or 0)).reshape(-1)
+        cache.put_query(query, vector)
+        return vector, "network"
+
     def semantic(self, query="", seed_key="", min_distance=0.0, max_distance=2.0, limit=100, allowed_keys=None):
         if not isinstance(query, str) or len(query) > 20000:
             raise IntegrationError("语义查询无效或过长。")
@@ -331,11 +394,37 @@ class ZoteroGateway:
             raise IntegrationError("候选 key 不在当前文库，已拒绝跨库混用。", "library_mismatch")
         if not allowed:
             raise IntegrationError("当前范围内没有可比较的文献。")
-        payload = dict(operation='map', query=query.strip(), seed_key='', min_distance=0.0,
-                       max_distance=2.0, limit=limit, tail=tail,
-                       allowed_keys=sorted(allowed), library=self.library)
-        return self._run_json([self.tool_python, str(Path(__file__).with_name("semantic_worker.py"))],
-                               input_text=json.dumps(payload))
+        # Score locally when the vectors are already here: the item vectors
+        # are cached on disk and the query's own embedding in memory, so a
+        # repeat question costs no network call and no index read.
+        try:
+            keys, matrix, vector_source = self._item_vectors(allowed, library_keys)
+            query_vector, query_source = self._query_vector(query.strip())
+            from .vector_source import decode_matrix  # noqa: F401  (kept for the shape contract)
+            import numpy as np
+            unit = matrix / np.linalg.norm(matrix, axis=1, keepdims=True)
+            norm = float(np.linalg.norm(query_vector))
+            if norm <= 0:
+                raise IntegrationError("查询向量无效。")
+            distances = np.clip(1.0 - unit @ (query_vector / norm), 0.0, 2.0)
+            rows = [{"key": key, "distance": float(distance)}
+                    for key, distance in zip(keys, distances)]
+            rows.sort(key=lambda row: (row["distance"], row["key"]))
+            tail = int(max(1, min(tail, max(1, len(rows)))))
+            return {"items": rows[:limit], "similar_tail": rows[:tail],
+                    "dissimilar_tail": list(reversed(rows[-tail:])),
+                    "scored_items": len(rows), "matched_items": len(rows),
+                    "closest_distance": round(float(rows[0]["distance"]), 6) if rows else None,
+                    "farthest_distance": round(float(rows[-1]["distance"]), 6) if rows else None,
+                    "tail_size": tail, "query_source": query_source,
+                    "vector_source": vector_source,
+                    "aggregation": "cosine_distance_to_item_mean_vector",
+                    "full_candidate_scan": True,
+                    "warnings": ["距离基于每篇文献的条目级均值向量，与库总览页的几何一致。"]}
+        except Exception as exc:
+            if isinstance(exc, IntegrationError):
+                raise
+            raise IntegrationError("语义比较不可用：%s" % str(exc)[:200]) from exc
 
     def status(self):
         self._cli("config")  # Validate CLI availability without returning credentials.
