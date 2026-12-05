@@ -29,3 +29,24 @@
 .type-option input{margin:0;accent-color:#658b48}
 .type-name{flex:1;color:#33452f}
 .type-count{font-size:11px;color:#8d9883;font-family:var(--serif)}
+
+/* Searchable paper picker: replaces a select holding every paper. */
+.picker{position:relative}
+.picker-input{width:100%;padding:8px 11px;border:1px solid var(--line);border-radius:7px;background:#fff;font-size:13px}
+.picker-input:focus{outline:2px solid #b9cb98;outline-offset:1px}
+.picker-results{position:absolute;z-index:8;left:0;right:0;top:calc(100% + 3px);max-height:280px;overflow-y:auto;background:#fff;border:1px solid var(--line);border-radius:7px;box-shadow:0 8px 22px #263d3622}
+.picker-row{display:block;width:100%;text-align:left;border:0;background:none;padding:8px 12px;border-bottom:1px solid #f0f2ea;cursor:pointer}
+.picker-row:hover{background:#f4f7ec}
+.picker-title{display:block;font-size:12.5px;color:#33452f;line-height:1.5}
+.picker-sub{display:block;font-size:10.5px;color:#8d9883;margin-top:1px}
+.picker-empty{padding:10px 12px;font-size:12px}
+.picker-status{margin:5px 0 0;font-size:10.5px}
+
+/* Word cloud: the bubbles are a search entry, not a chart. */
+.word-cloud{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:baseline;max-height:260px;overflow-y:auto;padding:12px 4px;background:#fbfcf7;border:1px solid var(--line);border-radius:8px}
+.word-bubble{border:0;background:none;padding:2px 5px;border-radius:7px;cursor:pointer;color:#5c7355;line-height:1.35;transition:background .12s,color .12s;font-family:Georgia,'Noto Serif SC',serif}
+.word-bubble:hover{background:#eef2e3;color:#33452f}
+.word-bubble.picked{background:#456b4a;color:#f4f6ef}
+.word-picked{margin:10px 0 2px;display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.word-picked .chip{display:inline-flex;align-items:center;gap:4px}
+.word-picked .chip button{border:0;background:none;cursor:pointer;color:#6c7d65;font-size:13px;padding:0 2px;line-height:1}

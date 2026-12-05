@@ -5,6 +5,7 @@ import os
 import re
 import secrets
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,6 +18,7 @@ from pydantic import BaseModel, Field
 from .store import Store
 from . import journals
 from . import item_types
+from . import words as words_module
 from . import export as export_module
 from .bridge import BridgeError, bridge_summary, review_question as bridge_review_question, validate_bridge
 from .zotero import ZoteroGateway, IntegrationError
@@ -25,7 +27,8 @@ from .analysis import Analyzer, AnalysisError
 ROOT = Path(__file__).resolve().parent.parent
 DATA = Path(os.environ.get('PAPER_ROULETTE_DATA_DIR', ROOT / 'runtime-data'))
 KEY = re.compile(r'^[A-Z0-9]{8}$')
-MODES = {'random', 'collection', 'forgotten', 'distant', 'related', 'type'}
+MODES = {'random', 'collection', 'forgotten', 'distant', 'related', 'type',
+         'extreme', 'words'}
 
 
 class Draw(BaseModel):
@@ -39,6 +42,12 @@ class Draw(BaseModel):
     articles_only: bool = False
     #: Zotero item types to draw from. Empty means every type.
     item_types: list[str] = Field(default_factory=list, max_length=20)
+    #: Which end of the distance ordering to draw from.
+    extreme: str = 'similar'
+    #: How many papers at each end form the random window.
+    tail: int = Field(default=5, ge=1, le=200)
+    #: Terms picked from the word cloud.
+    terms: list[str] = Field(default_factory=list, max_length=20)
 
 
 class Feedback(BaseModel):
@@ -120,6 +129,33 @@ def check_key(key):
     return key
 
 
+
+def cached_tails(app, gateway, query, tail, allowed, ttl=900.0):
+    """Score a query against the library, reusing a recent result.
+
+    The full scan takes about twenty seconds because every chunk of every
+    paper is compared. The same idea asked twice in a row should not pay that
+    twice, so the result is kept briefly, keyed by the query and the exact
+    candidate set.
+    """
+    import hashlib
+    signature = hashlib.sha256(
+        (query + '|' + str(tail) + '|' + '|'.join(sorted(allowed))).encode()).hexdigest()
+    cache = app.state.semantic_cache
+    now = time.monotonic()
+    with app.state.lock:
+        entry = cache.get(signature)
+        if entry and now - entry[0] < ttl:
+            return entry[1]
+    result = gateway.semantic_tails(query, tail=tail, allowed_keys=allowed)
+    with app.state.lock:
+        if len(cache) > 40:
+            # Drop the oldest entries; the cache is a convenience, not a store.
+            for key in sorted(cache, key=lambda k: cache[k][0])[:20]:
+                cache.pop(key, None)
+        cache[signature] = (now, result)
+    return result
+
 def select_candidate(papers, params, seen, rng=secrets.SystemRandom()):
     wanted_types = [str(t).strip() for t in (getattr(params, 'item_types', None) or []) if str(t).strip()]
     candidates = [p for p in papers if p['key'] not in params.exclude]
@@ -171,6 +207,11 @@ def create_app(gateway=None, analyzer=None, store=None):
     app.state.subscription_locks = {}
     app.state.lock = threading.Lock()
     app.state.draw_lock = threading.Lock()
+    # Scoring every paper against a query takes about twenty seconds, so the
+    # result is kept for a while. The cache is keyed by the query and the
+    # candidate set, so a different idea or a different scope is a miss.
+    app.state.semantic_cache = {}
+    app.state.semantic_cache_ttl = 900.0
     g, a, s = app.state.gateway, app.state.analyzer, app.state.store
 
     @app.middleware('http')
@@ -265,6 +306,12 @@ def create_app(gateway=None, analyzer=None, store=None):
             raise HTTPException(422, '请先选择一个 Zotero 合集。')
         if params.mode == 'type' and not params.item_types:
             raise HTTPException(422, '请至少选择一种文献类型。')
+        if params.mode == 'extreme' and not params.query.strip():
+            raise HTTPException(422, '请先写下你的想法。')
+        if params.mode == 'words' and not params.terms:
+            raise HTTPException(422, '请至少点选一个词。')
+        if params.mode == 'extreme' and params.extreme not in ('similar', 'dissimilar'):
+            raise HTTPException(422, '只能选择最相似或最不相似。')
         if params.min_distance > params.max_distance:
             raise HTTPException(422, '最小距离不能大于最大距离。')
         with app.state.draw_lock:
@@ -285,12 +332,83 @@ def create_app(gateway=None, analyzer=None, store=None):
                 detail = g.semantic(query='' if params.seed_key else params.query, seed_key=params.seed_key, min_distance=params.min_distance, max_distance=params.max_distance, limit=max(1, len(allowed)), allowed_keys=allowed)
                 distances = {x['key']: x['distance'] for x in detail.get('items', [])}
                 papers = [p | {'distance': distances[p['key']]} for p in papers if p['key'] in distances]
+            elif params.mode == 'extreme':
+                # One idea, two directions: the papers closest to it and the
+                # ones farthest from it, each drawn from a small window at its
+                # end so the draw stays a chance encounter rather than a
+                # lookup for the single nearest paper.
+                allowed = [p['key'] for p in papers if p['key'] not in params.exclude]
+                if not allowed:
+                    raise HTTPException(404, '当前范围没有可抽取的文献。')
+                try:
+                    detail = cached_tails(app, g, params.query, params.tail, allowed,
+                                          app.state.semantic_cache_ttl)
+                except IntegrationError as exc:
+                    raise HTTPException(503, f'语义比较不可用：{exc}')
+                tail_key = 'similar_tail' if params.extreme == 'similar' else 'dissimilar_tail'
+                window = detail.get(tail_key) or []
+                if not window:
+                    raise HTTPException(404, '没有可比较的文献：索引可能没有覆盖当前范围。')
+                chosen_row = secrets.SystemRandom().choice(window)
+                lookup = {p['key']: p for p in papers}
+                paper = lookup.get(chosen_row['key'])
+                if paper is None:
+                    raise HTTPException(404, '抽中的文献已不在当前范围。')
+                paper = dict(paper) | {'distance': chosen_row.get('distance')}
+                s.event(paper['key'], 'draw', {'mode': params.mode, 'direction': params.extreme,
+                                               'distance': chosen_row.get('distance')})
+                return {'paper': paper, 'candidates': len(window),
+                        'feedback': s.feedback(paper['key']),
+                        'semantic': {k: v for k, v in detail.items()
+                                     if k not in ('items', 'similar_tail', 'dissimilar_tail')}}
+            elif params.mode == 'words':
+                # The words picked from the cloud become one query. More words
+                # make the query more specific and the draw more concentrated.
+                allowed = [p['key'] for p in papers if p['key'] not in params.exclude]
+                if not allowed:
+                    raise HTTPException(404, '当前范围没有可抽取的文献。')
+                query = ' '.join(dict.fromkeys(str(t).strip() for t in params.terms if str(t).strip()))
+                try:
+                    detail = cached_tails(app, g, query, params.tail, allowed,
+                                          app.state.semantic_cache_ttl)
+                except IntegrationError as exc:
+                    raise HTTPException(503, f'语义比较不可用：{exc}')
+                window = detail.get('similar_tail') or []
+                if not window:
+                    raise HTTPException(404, '没有找到与所选词语相近的文献。')
+                chosen_row = secrets.SystemRandom().choice(window)
+                lookup = {p['key']: p for p in papers}
+                paper = lookup.get(chosen_row['key'])
+                if paper is None:
+                    raise HTTPException(404, '抽中的文献已不在当前范围。')
+                paper = dict(paper) | {'distance': chosen_row.get('distance')}
+                s.event(paper['key'], 'draw', {'mode': params.mode, 'terms': params.terms,
+                                               'distance': chosen_row.get('distance')})
+                return {'paper': paper, 'candidates': len(window),
+                        'feedback': s.feedback(paper['key']),
+                        'semantic': {k: v for k, v in detail.items()
+                                     if k not in ('items', 'similar_tail', 'dissimilar_tail')}}
             chosen, count = select_candidate(papers, params.model_copy(update={'collection': ''}), s.last_seen())
             paper = g.paper(chosen['key'])
             if 'distance' in chosen:
                 paper['distance'] = chosen['distance']
             s.event(paper['key'], 'draw', {'mode': params.mode, 'candidates': count, 'distance': chosen.get('distance')})
             return {'paper': paper, 'candidates': count, 'feedback': s.feedback(paper['key']), 'semantic': {k: v for k, v in detail.items() if k != 'items'}}
+
+    @app.get('/api/words')
+    def word_cloud(collection: str = '', limit: int = 120):
+        """The words the library is made of, for the word-cloud picker.
+
+        The counts say how many papers mention a word, which is what the
+        bubble size shows. It is a measure of coverage, not of importance.
+        """
+        papers = g.items()
+        scope = collection_scope(collection)
+        if scope is not None:
+            papers = [p for p in papers if scope.intersection(p.get('collections', []))]
+        result = words_module.term_cloud(papers, limit=max(1, min(int(limit or 120), 300)))
+        result['collection'] = collection
+        return result
 
     @app.get('/api/item-types')
     def item_type_breakdown(collection: str = ''):
