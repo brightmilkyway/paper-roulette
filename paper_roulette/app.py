@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from .store import Store
 from . import journals
+from . import item_types
 from . import export as export_module
 from .bridge import BridgeError, bridge_summary, review_question as bridge_review_question, validate_bridge
 from .zotero import ZoteroGateway, IntegrationError
@@ -24,7 +25,7 @@ from .analysis import Analyzer, AnalysisError
 ROOT = Path(__file__).resolve().parent.parent
 DATA = Path(os.environ.get('PAPER_ROULETTE_DATA_DIR', ROOT / 'runtime-data'))
 KEY = re.compile(r'^[A-Z0-9]{8}$')
-MODES = {'random', 'collection', 'forgotten', 'distant', 'related'}
+MODES = {'random', 'collection', 'forgotten', 'distant', 'related', 'type'}
 
 
 class Draw(BaseModel):
@@ -36,6 +37,8 @@ class Draw(BaseModel):
     max_distance: float = Field(default=2, ge=0, le=2)
     exclude: list[str] = Field(default_factory=list, max_length=2000)
     articles_only: bool = False
+    #: Zotero item types to draw from. Empty means every type.
+    item_types: list[str] = Field(default_factory=list, max_length=20)
 
 
 class Feedback(BaseModel):
@@ -118,9 +121,22 @@ def check_key(key):
 
 
 def select_candidate(papers, params, seen, rng=secrets.SystemRandom()):
-    candidates = [p for p in papers if p['key'] not in params.exclude and (not params.articles_only or p.get('item_type') in ('journalArticle', 'conferencePaper'))]
+    wanted_types = [str(t).strip() for t in (getattr(params, 'item_types', None) or []) if str(t).strip()]
+    candidates = [p for p in papers if p['key'] not in params.exclude]
+    # The collection scope narrows the population first, then the type filter
+    # applies inside what is left. The other order would answer "a thesis
+    # anywhere in the library" with "a thesis in this collection" and quietly
+    # return nothing.
     if params.collection:
         candidates = [p for p in candidates if params.collection in p.get('collections', [])]
+    # "Only journal and conference papers" and an explicit type choice are two
+    # filters on the same thing. When the user has chosen types, those choices
+    # are the more specific instruction and the switch steps aside; otherwise
+    # the two would silently cancel each other out and leave nothing to draw.
+    if wanted_types:
+        candidates = item_types.filter_by_types(candidates, wanted_types)
+    elif params.articles_only:
+        candidates = [p for p in candidates if p.get('item_type') in ('journalArticle', 'conferencePaper')]
     if params.mode == 'forgotten' and candidates:
         unseen = [p for p in candidates if p['key'] not in seen]
         if unseen:
@@ -247,6 +263,8 @@ def create_app(gateway=None, analyzer=None, store=None):
             raise HTTPException(422, '请选择可用的抽卡模式。')
         if params.mode == 'collection' and not params.collection:
             raise HTTPException(422, '请先选择一个 Zotero 合集。')
+        if params.mode == 'type' and not params.item_types:
+            raise HTTPException(422, '请至少选择一种文献类型。')
         if params.min_distance > params.max_distance:
             raise HTTPException(422, '最小距离不能大于最大距离。')
         with app.state.draw_lock:
@@ -273,6 +291,21 @@ def create_app(gateway=None, analyzer=None, store=None):
                 paper['distance'] = chosen['distance']
             s.event(paper['key'], 'draw', {'mode': params.mode, 'candidates': count, 'distance': chosen.get('distance')})
             return {'paper': paper, 'candidates': count, 'feedback': s.feedback(paper['key']), 'semantic': {k: v for k, v in detail.items() if k != 'items'}}
+
+    @app.get('/api/item-types')
+    def item_type_breakdown(collection: str = ''):
+        """How many items of each type the library holds.
+
+        The picker shows these numbers so the choice is made against what the
+        library actually contains, not against a guess.
+        """
+        papers = g.items()
+        scope = collection_scope(collection)
+        if scope is not None:
+            papers = [p for p in papers if scope.intersection(p.get('collections', []))]
+        return {'types': item_types.type_counts(papers),
+                'total': len(papers),
+                'collection': collection}
 
     @app.get('/api/papers/{key}')
     def paper(key: str):

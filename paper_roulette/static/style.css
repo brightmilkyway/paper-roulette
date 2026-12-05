@@ -20,3 +20,12 @@
 .bridge-hypothesis{font-family:var(--serif);font-size:14px;line-height:1.75;color:#2f4432;margin:6px 0 8px}
 .bridge-card .helper{margin:3px 0}
 .chip{display:inline-block;background:#eef2e3;border:1px solid #dfe6d2;border-radius:10px;padding:2px 9px;margin:2px 4px 2px 0;font-size:11px;color:#4f6350}
+
+/* Literature type picker: the counts matter as much as the names, because the
+   user is choosing against what the library actually holds. */
+.type-picker{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:7px;margin:8px 0 4px}
+.type-option{display:flex;align-items:center;gap:7px;padding:7px 11px;border:1px solid #e1e4db;border-radius:7px;background:#fbfcf7;cursor:pointer;font-size:12.5px}
+.type-option:hover{border-color:#b9cb98;background:#f6f8f0}
+.type-option input{margin:0;accent-color:#658b48}
+.type-name{flex:1;color:#33452f}
+.type-count{font-size:11px;color:#8d9883;font-family:var(--serif)}

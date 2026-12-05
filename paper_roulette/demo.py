@@ -224,6 +224,33 @@ _COLLECTION_ROWS = (
 _LIBRARY = {"type": "user", "id": 0}
 
 
+def _demo_item_type(key: str, journal: str) -> str:
+    """The demo library holds several kinds of work, so the type picker has
+    something to show. The assignment is deterministic in the key.
+
+    Most entries are journal articles; a minority are books, chapters,
+    theses, reports or documents, which is roughly the shape of a real
+    humanities library and keeps the counts uneven in a believable way.
+    """
+    name = str(journal or "")
+    if "会议" in name or "Conference" in name:
+        return "conferencePaper"
+    if "丛书" in name or "Handbook" in name or "手册" in name:
+        return "book"
+    if "年报" in name or "Report" in name:
+        return "report"
+    tail = int(str(key)[-2:]) if str(key)[-2:].isdigit() else 0
+    if tail % 7 == 3:
+        return "book"
+    if tail % 11 == 5:
+        return "thesis"
+    if tail % 13 == 7:
+        return "bookSection"
+    if tail % 17 == 11:
+        return "document"
+    return "journalArticle"
+
+
 def _build_papers():
     papers = []
     for (key, cluster, title, authors, year, journal, doi, abstract,
@@ -241,7 +268,7 @@ def _build_papers():
             "doi": doi,
             "tags": list(tags),
             "collections": list(collections),
-            "item_type": "journalArticle",
+            "item_type": _demo_item_type(key, journal),
             "zotero_uri": f"zotero://select/library/items/{key}",
             "library": dict(_LIBRARY),
         })
