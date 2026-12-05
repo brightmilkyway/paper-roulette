@@ -126,9 +126,25 @@ def run(payload):
     low, high = payload.get("min_distance", 0), payload.get("max_distance", 2)
     hits = sorted(({"key": key, "distance": distance} for key, distance in scores.items()
                    if low <= distance <= high and key != payload.get("seed_key")), key=lambda row: (row["distance"], row["key"]))
-    return {**base, "items": hits[:payload.get("limit", 100)], "matched_items": len(hits), "scored_items": len(scores),
-            "min_distance": low, "max_distance": high, "query_source": source,
-            "aggregation": "minimum_cosine_distance_across_chunk_pairs", "full_candidate_scan": True}
+    result = {**base, "items": hits[:payload.get("limit", 100)], "matched_items": len(hits), "scored_items": len(scores),
+              "min_distance": low, "max_distance": high, "query_source": source,
+              "aggregation": "minimum_cosine_distance_across_chunk_pairs", "full_candidate_scan": True}
+    # The two tails of the same distribution. Drawing from a tail rather than
+    # from its single extreme keeps the draw a chance encounter instead of a
+    # search: the most similar paper is always the same one, so returning it
+    # every time would turn the mode into a lookup.
+    tail = int(payload.get("tail", 0) or 0)
+    if tail > 0:
+        tail = min(tail, max(1, len(hits)))
+        result['similar_tail'] = hits[:tail]
+        result['dissimilar_tail'] = list(reversed(hits[-tail:]))
+        result['tail_size'] = tail
+        # The extremes are what the page reports: the closest and the farthest
+        # distance in the whole candidate set.
+        if hits:
+            result['closest_distance'] = round(float(hits[0]['distance']), 6)
+            result['farthest_distance'] = round(float(hits[-1]['distance']), 6)
+    return result
 
 
 def main():

@@ -313,6 +313,30 @@ class ZoteroGateway:
         payload = dict(query=query, seed_key=seed_key, min_distance=min_distance, max_distance=max_distance, limit=limit, allowed_keys=sorted(allowed), library=self.library)
         return self._run_json([self.tool_python, str(Path(__file__).with_name("semantic_worker.py"))], input_text=json.dumps(payload))
 
+    def semantic_tails(self, query, tail=5, allowed_keys=None, limit=1000):
+        """Score every candidate against a query and return both tails.
+
+        The point is to draw from the extremes without always returning the
+        extreme: the closest paper is the same one every time, which makes a
+        search out of a discovery tool. A tail is a small band at each end of
+        the distance ordering, and the draw picks from it.
+        """
+        if not isinstance(query, str) or not query.strip() or len(query) > 20000:
+            raise IntegrationError("请先写下一个想法或词组。")
+        if not isinstance(tail, int) or not 1 <= tail <= 200:
+            raise IntegrationError("随机窗口须为 1–200。")
+        library_keys = {p["key"] for p in self.items()}
+        allowed = library_keys if allowed_keys is None else {_key(k) for k in allowed_keys}
+        if allowed - library_keys:
+            raise IntegrationError("候选 key 不在当前文库，已拒绝跨库混用。", "library_mismatch")
+        if not allowed:
+            raise IntegrationError("当前范围内没有可比较的文献。")
+        payload = dict(operation='map', query=query.strip(), seed_key='', min_distance=0.0,
+                       max_distance=2.0, limit=limit, tail=tail,
+                       allowed_keys=sorted(allowed), library=self.library)
+        return self._run_json([self.tool_python, str(Path(__file__).with_name("semantic_worker.py"))],
+                               input_text=json.dumps(payload))
+
     def status(self):
         self._cli("config")  # Validate CLI availability without returning credentials.
         items, collections = self.items(), self.collections()

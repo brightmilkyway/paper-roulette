@@ -36,8 +36,115 @@ async function loadTypeCounts(collection){
   return state.typeRows;
 }
 
-function renderMode(){const mode=state.mode;$$('[data-mode]').forEach(b=>b.classList.toggle('active',b.dataset.mode===mode));let fields='';if(mode!=='random'&&mode!=='forgotten')fields+=`<label class="field">抽取范围<select id="draw-collection">${collectionOptions()}</select></label>`;if(mode==='type')fields+=`<div class="field"><span class="field-label">文献类型</span><div id="type-picker-host">正在读取类型分布…</div></div>`;if(mode==='distant'||mode==='related'){fields+=`<div class="fields-row">${mode==='distant'?'<label class="field">当前研究主题<input id="draw-query" type="text" placeholder="如：计算文学中的人物关系"></label>':''}<label class="field">种子文献${mode==='distant'?'（选填，优先使用已有向量）':''}<select id="draw-seed"><option value="">选择一篇论文</option>${state.papers.map(p=>`<option value="${esc(p.key)}" ${state.current?.key===p.key?'selected':''}>${esc(p.title.slice(0,65))}</option>`).join('')}</select></label></div><div class="fields-row"><label class="field small">最小余弦距离<input id="distance-min" type="number" value="${mode==='distant'?'.8':'0'}" min="0" max="2" step=".05"></label><label class="field small">最大余弦距离<input id="distance-max" type="number" value="${mode==='distant'?'2':'.8'}" min="0" max="2" step=".05"></label></div><p class="helper">距离越大，语义越远。只在现有索引覆盖的文献中筛选，再随机抽取；数值不是跨学科程度的保证。</p>`}$('#mode-fields').innerHTML=fields;if(mode==='type'){const collection=$('#draw-collection')?.value||'';loadTypeCounts(collection).then(rows=>{const host=$('#type-picker-host');if(!host)return;const selected=$$('#type-picker-host input[type=checkbox]:checked').map(i=>i.dataset.type);host.innerHTML=typePicker(rows,selected);$$('#type-picker-host input[type=checkbox]').forEach(box=>box.onchange=()=>{const count=$$('#type-picker-host input[type=checkbox]:checked').length;const total=$$('#type-picker-host input[type=checkbox]').length;$('#draw-explanation').textContent=count?('已选 '+count+' 种类型，共 '+count+' 类文献参与抽取。'):'请至少选择一种文献类型。';});});}$('#draw-explanation').textContent=mode==='forgotten'?'优先遇见本工具中尚未访问的文献，之后抽取最早访问的一组。':mode==='collection'?'从所选 Zotero 合集的完整候选集中等概率抽取。':mode==='random'?'在完整候选集中等概率抽取，每篇文献机会相同。':mode==='type'?'在所选文献类型中等概率抽取，每篇文献机会相同。':'先按真实语义距离筛选，再在候选集中等概率抽取。';}
-async function drawPaper(){const b=$('#draw');b.disabled=true;b.innerHTML='<span class="spinner"></span> 正在抽取';try{const body={mode:state.mode,collection:$('#draw-collection')?.value||'',item_types:$$('#type-picker-host input[type=checkbox]:checked').map(i=>i.dataset.type),query:$('#draw-query')?.value||'',seed_key:$('#draw-seed')?.value||'',min_distance:Number($('#distance-min')?.value||0),max_distance:Number($('#distance-max')?.value||2),exclude:state.excluded,articles_only:$('#articles-only').checked};const result=await api('/draw',body);state.current=result.paper;state.feedback=result.feedback;state.excluded.push(result.paper.key);$('#draw-result').innerHTML=`<div class="section-row"><div><span class="section-kicker">YOUR NEXT ENCOUNTER</span><h2>这一次，遇见它</h2></div><span class="helper">从 ${result.candidates} 篇候选中随机抽取</span></div><div class="result-highlight">${card(result.paper)}</div><div class="actions"><button id="skip-paper" class="secondary">跳过，再抽一篇</button><button id="reset-round" class="link-button">清空本轮排除记录</button></div>`;bindCards($('#draw-result'));$('#skip-paper').onclick=action(async()=>{await api('/papers/'+state.current.key+'/skip',{});await drawPaper()});$('#reset-round').onclick=()=>{state.excluded=[];notice('本轮排除记录已清空。')};if(result.semantic?.warnings?.length)notice(result.semantic.warnings.join('\n'));}finally{b.disabled=false;b.innerHTML='✳ 抽一篇论文 <span>↗</span>'}}
+
+/* ---------------------------------------------------------- paper picker */
+
+// A searchable replacement for a <select> holding every paper in the library.
+// `host` is the element to fill; `options` is {value, label, sub} per item.
+function paperPicker(host, options, {value = '', placeholder = '输入标题、作者或年份…', onChange = () => {}} = {}) {
+  const chosen = new Map();
+  let current = '';
+
+  host.innerHTML = `
+    <div class="picker">
+      <input class="picker-input" type="search" placeholder="${esc(placeholder)}"
+             value="${esc(value)}" role="combobox" aria-expanded="false" aria-autocomplete="list">
+      <div class="picker-results" role="listbox" hidden></div>
+    </div>
+    <p class="picker-status helper"></p>`;
+
+  const input = host.querySelector('.picker-input');
+  const results = host.querySelector('.picker-results');
+  const status = host.querySelector('.picker-status');
+
+  const render = (list, note) => {
+    if (!list.length) {
+      results.innerHTML = '<p class="muted picker-empty">没有匹配的文献。</p>';
+      results.hidden = false;
+      status.textContent = note || '';
+      return;
+    }
+    results.innerHTML = list.map(item => `<button type="button" class="picker-row" role="option"
+        data-value="${esc(item.value)}" aria-selected="${item.value === current}">
+        <span class="picker-title">${esc(item.label)}</span>
+        ${item.sub ? `<span class="picker-sub">${esc(item.sub)}</span>` : ''}
+      </button>`).join('');
+    results.hidden = false;
+    status.textContent = note || '';
+    results.querySelectorAll('.picker-row').forEach(row => row.onclick = () => {
+      current = row.dataset.value;
+      chosen.set(current, true);
+      input.value = row.querySelector('.picker-title').textContent;
+      results.hidden = true;
+      input.setAttribute('aria-expanded', 'false');
+      onChange(current);
+    });
+  };
+
+  const filter = () => {
+    const query = input.value.trim().toLowerCase();
+    const pool = options.filter(item => {
+      if (!query) return true;
+      return (item.label + ' ' + (item.sub || '')).toLowerCase().includes(query);
+    });
+    current = '';
+    render(pool.slice(0, 40), pool.length > 40
+      ? `匹配 ${pool.length} 篇，显示前 40 篇。` : `匹配 ${pool.length} 篇。`);
+  };
+
+  input.addEventListener('input', filter);
+  input.addEventListener('focus', () => { input.setAttribute('aria-expanded', 'true'); filter(); });
+  input.addEventListener('blur', () => setTimeout(() => { results.hidden = true; input.setAttribute('aria-expanded', 'false'); }, 150));
+  input.addEventListener('keydown', event => {
+    if (event.key === 'Escape') { results.hidden = true; input.blur(); }
+    if (event.key === 'Enter') {
+      const first = results.querySelector('.picker-row');
+      if (first) { event.preventDefault(); first.click(); }
+    }
+  });
+
+  // The value is read through this, so the caller never touches the DOM.
+  host.getValue = () => current;
+  host.setValue = key => { current = key || ''; };
+  if (value) { current = value; input.value = value; }
+  else {
+    filter();
+  }
+  return host;
+}
+
+function paperOptions(papers, currentKey) {
+  return papers.map(p => ({
+    value: p.key,
+    label: p.title || '(无标题)',
+    sub: [p.year ? String(p.year) : '', (p.authors || []).slice(0, 2).join('、')].filter(Boolean).join(' · '),
+  })).sort((a, b) => a.label.localeCompare(b.label, 'zh'));
+}
+
+function renderMode(){const mode=state.mode;$$('[data-mode]').forEach(b=>b.classList.toggle('active',b.dataset.mode===mode));let fields='';if(mode!=='random'&&mode!=='forgotten')fields+=`<label class="field">抽取范围<select id="draw-collection">${collectionOptions()}</select></label>`;if(mode==='type')fields+=`<div class="field"><span class="field-label">文献类型</span><div id="type-picker-host">正在读取类型分布…</div></div>`;
+if(mode==='extreme')fields+=`<div class="field"><span class="field-label">你的想法</span><input id="draw-idea" type="text" placeholder="写下一个念头、问题或主题，比如：读者如何判断一段文字是谁写的"></div><div class="fields-row"><label class="field small">取哪一端<select id="draw-extreme"><option value="similar">最接近的一端</option><option value="dissimilar">最远离的一端</option></select></label><label class="field small">随机窗口<input id="draw-tail" type="number" value="5" min="1" max="100"></label></div><p class="helper">从最近或最远的一小段里随机取一篇，而不是每次都取那唯一最近的一篇——遇见，不是检索。距离是向量空间里的几何事实。</p>`;
+if(mode==='words')fields+=`<div class="field"><span class="field-label">点选几个词</span><div id="word-cloud-host"><p class="helper">正在读取词汇…</p></div><div id="word-picked" class="word-picked"></div><div class="fields-row"><label class="field small">随机窗口<input id="draw-tail" type="number" value="5" min="1" max="100"></label></div><p class="helper">词越大，说明它在越多篇文献里出现过。点选的词会合成一次检索，词越多结果越集中。</p>`;if(mode==='distant'||mode==='related'){fields+=`<div class="fields-row">${mode==='distant'?'<label class="field">当前研究主题<input id="draw-query" type="text" placeholder="如：计算文学中的人物关系"></label>':''}<label class="field">种子文献${mode==='distant'?'（选填，优先使用已有向量）':''}<div id="draw-seed-picker" class="picker-host"></div></label></div><div class="fields-row"><label class="field small">最小余弦距离<input id="distance-min" type="number" value="${mode==='distant'?'.8':'0'}" min="0" max="2" step=".05"></label><label class="field small">最大余弦距离<input id="distance-max" type="number" value="${mode==='distant'?'2':'.8'}" min="0" max="2" step=".05"></label></div><p class="helper">距离越大，语义越远。只在现有索引覆盖的文献中筛选，再随机抽取；数值不是跨学科程度的保证。</p>`}$('#mode-fields').innerHTML=fields;
+if(mode==='distant'||mode==='related'){
+  const host=$('#draw-seed-picker');
+  if(host&&!host.getValue)paperPicker(host,paperOptions(state.papers,state.current?.key),
+    {value:state.current?.key||'',placeholder:'输入标题、作者或年份来搜索…'});
+}
+if(mode==='extreme'&&$('#draw-idea'))$('#draw-idea').focus();
+if(mode==='words')loadWordCloud();
+
+if(mode==='type'){const collection=$('#draw-collection')?.value||'';loadTypeCounts(collection).then(rows=>{const host=$('#type-picker-host');if(!host)return;const selected=$$('#type-picker-host input[type=checkbox]:checked').map(i=>i.dataset.type);host.innerHTML=typePicker(rows,selected);$$('#type-picker-host input[type=checkbox]').forEach(box=>box.onchange=()=>{const count=$$('#type-picker-host input[type=checkbox]:checked').length;const total=$$('#type-picker-host input[type=checkbox]').length;$('#draw-explanation').textContent=count?('已选 '+count+' 种类型，共 '+count+' 类文献参与抽取。'):'请至少选择一种文献类型。';});});}$('#draw-explanation').textContent={
+    forgotten:'优先遇见本工具中尚未访问的文献，之后抽取最早访问的一组。',
+    collection:'从所选 Zotero 合集的完整候选集中等概率抽取。',
+    random:'在完整候选集中等概率抽取，每篇文献机会相同。',
+    type:'在所选文献类型中等概率抽取，每篇文献机会相同。',
+    extreme:'把你的想法与全库比较，从最近或最远的一小段里随机取一篇。「远」指在这个向量空间里离得远，不等于「不相关」。',
+    words:'用点选的词组成一次检索，从最相近的一小段里随机取一篇。',
+    distant:'先按真实语义距离筛选，再在候选集中等概率抽取。',
+    related:'以指定论文为种子，在它的语义邻居里随机抽取。',
+  }[mode]||'在完整候选集中等概率抽取，每篇文献机会相同。';}
+async function drawPaper(){const b=$('#draw');b.disabled=true;b.innerHTML='<span class="spinner"></span> 正在抽取';try{const body={mode:state.mode,collection:$('#draw-collection')?.value||'',extreme:$('#draw-extreme')?.value||'similar',tail:Number($('#draw-tail')?.value||5),terms:state.pickedTerms||[],extreme:$('#draw-extreme')?.value||'similar',tail:Number($('#draw-tail')?.value||5),terms:state.pickedTerms||[],item_types:$$('#type-picker-host input[type=checkbox]:checked').map(i=>i.dataset.type),query:($('#draw-idea')?.value||$('#draw-query')?.value||''),seed_key:$('#draw-seed-picker')?.getValue?$('#draw-seed-picker').getValue():'',min_distance:Number($('#distance-min')?.value||0),max_distance:Number($('#distance-max')?.value||2),exclude:state.excluded,articles_only:$('#articles-only').checked};const result=await api('/draw',body);state.current=result.paper;state.feedback=result.feedback;state.excluded.push(result.paper.key);const distanceNote=(typeof result.paper.distance==='number')
+    ? `<span class="helper">余弦距离 ${result.paper.distance.toFixed(4)}${result.semantic&&Number.isFinite(result.semantic.closest_distance)?`（全库最近 ${result.semantic.closest_distance.toFixed(4)}，最远 ${result.semantic.farthest_distance.toFixed(4)}）`:''}</span>`:'';
+$('#draw-result').innerHTML=`<div class="section-row"><div><span class="section-kicker">YOUR NEXT ENCOUNTER</span><h2>这一次，遇见它</h2></div><span class="helper">从 ${result.candidates} 篇候选中随机抽取</span>${distanceNote}</div><div class="result-highlight">${card(result.paper)}</div><div class="actions"><button id="skip-paper" class="secondary">跳过，再抽一篇</button><button id="reset-round" class="link-button">清空本轮排除记录</button></div>`;bindCards($('#draw-result'));$('#skip-paper').onclick=action(async()=>{await api('/papers/'+state.current.key+'/skip',{});await drawPaper()});$('#reset-round').onclick=()=>{state.excluded=[];notice('本轮排除记录已清空。')};if(result.semantic?.warnings?.length)notice(result.semantic.warnings.join('\n'));}finally{b.disabled=false;b.innerHTML='✳ 抽一篇论文 <span>↗</span>'}}
 async function openPaper(key){const data=await api('/papers/'+key);state.current=data.paper;state.feedback=data.feedback;if(location.hash!=='#explorer')location.hash='explorer';else await renderExplorer();}
 function cloudConsent(){return `<label class="check"><input id="cloud-consent" type="checkbox">将选中的文本发送给 ${esc(state.ai.provider||'当前 AI 服务')} / ${esc(state.ai.model||'模型')}，可能产生费用</label>`}
 async function consumeHandoff(){try{const key=localStorage.getItem('paper-roulette.selected-key');if(key&&/^[A-Z0-9]{8}$/.test(key)){localStorage.removeItem('paper-roulette.selected-key');return key}}catch(e){}return ''}
@@ -230,3 +337,67 @@ async function loadBridges(){
     if(jobId)window.__bridgeJob=jobId;
   }));
 }
+
+/* ---------------------------------------------------------------- word cloud */
+
+// The bubbles are a way in, not a chart: size says how many papers carry the
+// word, and picking some turns them into a query.
+function renderWordCloud(terms, host){
+  if(!host) return;
+  if(!terms||!terms.length){
+    host.innerHTML='<p class="helper">这个范围内没有可用的词。</p>';
+    renderPickedTerms();
+    return;
+  }
+  state.wordTerms=terms;
+  const counts=terms.map(t=>Number(t.count)||0);
+  const max=Math.max(...counts), min=Math.min(...counts);
+  const size=count=>{
+    const ratio=(count-min)/Math.max(1,max-min);
+    return (terms.length>60?14:16)+22*ratio;
+  };
+  host.innerHTML=`<div class="word-cloud">${terms.map(t=>
+    `<button type="button" class="word-bubble${(state.pickedTerms||[]).includes(t.term)?' picked':''}"
+      data-term="${esc(t.term)}" data-count="${t.count}"
+      style="font-size:${size(Number(t.count)||0).toFixed(1)}px"
+      title="${esc(t.term)} · ${t.count} 篇文献">${esc(t.term)}</button>`).join('')}</div>
+    <p class="helper">共 ${terms.length} 个词；词越大，说明它在越多篇文献里出现过。</p>`;
+  host.querySelectorAll('.word-bubble').forEach(button=>button.onclick=()=>{
+    const term=button.dataset.term;
+    state.pickedTerms=state.pickedTerms||[];
+    if(state.pickedTerms.includes(term)){
+      state.pickedTerms=state.pickedTerms.filter(t=>t!==term);
+    }else if(state.pickedTerms.length<20){
+      state.pickedTerms.push(term);
+    }
+    renderWordCloud(terms,host);
+  });
+  renderPickedTerms();
+}
+
+function renderPickedTerms(){
+  const host=$('#word-picked');
+  if(!host) return;
+  const picked=state.pickedTerms||[];
+  host.innerHTML=picked.length
+    ? `<span class="helper">已选：</span>${picked.map(t=>`<span class="chip">${esc(t)}<button type="button" data-remove="${esc(t)}" aria-label="移除 ${esc(t)}">×</button></span>`).join('')}`
+    : '<span class="helper">还没有点选任何词。</span>';
+  host.querySelectorAll('[data-remove]').forEach(button=>button.onclick=()=>{
+    state.pickedTerms=(state.pickedTerms||[]).filter(t=>t!==button.dataset.remove);
+    renderWordCloud(state.wordTerms||[], $('#word-cloud-host'));
+  });
+}
+
+async function loadWordCloud(){
+  const host=$('#word-cloud-host');
+  if(!host) return;
+  host.innerHTML='<p class="loading"><span class="spinner"></span>正在读取词汇…</p>';
+  try{
+    const value=await api('/words');
+    state.pickedTerms=state.pickedTerms||[];
+    renderWordCloud(value.terms||[], host);
+  }catch(error){
+    host.innerHTML=`<p class="report-warning">${esc(error.message)}</p>`;
+  }
+}
+
