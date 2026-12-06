@@ -51,6 +51,7 @@ class Draw(BaseModel):
     tail: int = Field(default=5, ge=1, le=200)
     #: Terms picked from the word cloud.
     terms: list[str] = Field(default_factory=list, max_length=20)
+    corpus_id: str = ''
 
 
 class Feedback(BaseModel):
@@ -305,8 +306,8 @@ def create_app(gateway=None, analyzer=None, store=None):
     def draw(params: Draw):
         if params.mode not in MODES:
             raise HTTPException(422, '请选择可用的抽卡模式。')
-        if params.mode == 'collection' and not params.collection:
-            raise HTTPException(422, '请先选择一个 Zotero 合集。')
+        if params.mode == 'collection' and not params.collection and not params.corpus_id:
+            raise HTTPException(422, '请先选择一个 Zotero 合集，或用材料选择器指定研究集合。')
         if params.mode == 'type' and not params.item_types:
             raise HTTPException(422, '请至少选择一种文献类型。')
         if params.mode == 'extreme' and not params.query.strip():
@@ -322,6 +323,22 @@ def create_app(gateway=None, analyzer=None, store=None):
             scope = collection_scope(params.collection)
             if scope is not None:
                 papers = [p for p in papers if scope.intersection(p.get('collections', []))]
+            # A corpus narrows the candidate set to the material the user
+            # assembled, so every mode draws from it rather than the whole
+            # library. It applies after the collection scope, because the two
+            # can be combined: a corpus that is itself a collection, and a
+            # collection within a corpus.
+            if params.corpus_id:
+                corpus = s.corpus(params.corpus_id)
+                if corpus is None:
+                    raise HTTPException(404, '研究集合不存在。')
+                wanted = {member.get('zotero_key') for member in corpus.get('members') or []}
+                wanted.discard('')
+                papers = [paper for paper in papers if paper.get('key') in wanted]
+                if not papers:
+                    if params.collection:
+                        raise HTTPException(404, '所选研究集合与这个合集没有重合的文献。')
+                    raise HTTPException(404, '研究集合里没有可抽取的文献。')
             detail = {}
             if params.mode in ('distant', 'related'):
                 if not params.query and not params.seed_key:
