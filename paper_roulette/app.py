@@ -19,6 +19,7 @@ from .store import Store
 from . import journals
 from . import item_types
 from . import words as words_module
+from . import figures
 from .corpus import SourceRef
 from .snapshot import build_snapshot, snapshot_from_keys, compare_to_library, describe as describe_snapshot
 from .corpus_builder import CorpusBuilder, enrich_availability
@@ -577,7 +578,23 @@ def create_app(gateway=None, analyzer=None, store=None):
 
     @app.get('/api/papers/{key}/evidence')
     def evidence(key: str):
-        return g.evidence(check_key(key))
+        """A paper's evidence, with what its text layer says about figures.
+
+        The figure index is text only — captions and the pages that mention
+        them. No image is read, extracted or stored; the PDF stays the only
+        copy. See docs/ADR-016.md.
+        """
+        result = g.evidence(check_key(key))
+        try:
+            result['figures'] = figures.to_public(figures.scan(result.get('pages') or []))
+        except Exception as exc:
+            # The figures are an addition to the evidence, so a failure here
+            # must not cost the caller the evidence itself.
+            result['figures'] = {'items': [], 'orphans': [], 'caption_total': 0,
+                                 'reference_total': 0,
+                                 'warnings': ['图表清单生成失败：%s' % str(exc)[:160]],
+                                 'note': '图表信息只来自文字层：图注原文与提到它的页码。图本身没有被读取。'}
+        return result
 
     @app.post('/api/papers/{key}/feedback')
     def feedback(key: str, body: Feedback):

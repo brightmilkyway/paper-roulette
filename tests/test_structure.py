@@ -16,6 +16,7 @@ from paper_roulette import analysis
 from paper_roulette.analysis import (AZ_ROLES, CHECK_SECTION, PAPER_HEADINGS,
                                      STRUCTURE_MAX_STEPS, STRUCTURE_MIN_STEPS,
                                      Analyzer, _match_heading, _validated_steps,
+                                     caption_evidence_for, condense_notes,
                                      pages_in_notes)
 
 
@@ -247,8 +248,14 @@ def test_no_page_anchors_is_reported_not_silent():
     assert any('页码锚点' in warning for warning in warnings)
 
 
-def test_a_huge_extract_set_is_trimmed_to_fit():
-    """The extracts arrive unbounded and can run past the request ceiling."""
+def test_a_huge_extract_set_still_covers_every_extract():
+    """Large input is condensed, not cut from the tail.
+
+    Cutting from the tail meant the pass read the opening of the paper and
+    called it the structure, so the steps never reached the method or the
+    results. Every extract has to be represented for the whole arc to be
+    visible.
+    """
     seen = {}
 
     def handler(request):
@@ -256,15 +263,70 @@ def test_a_huge_extract_set_is_trimmed_to_fit():
         data = json.loads(payload['messages'][1]['content'])
         seen['extracts'] = len(data['verified_extracts_and_inferences'])
         seen['chars'] = len(payload['messages'][1]['content'])
+        seen['first_points'] = data['verified_extracts_and_inferences'][0]['points']
         return reply({'is_structured': True, 'steps': [step('a'), step('b'), step('c')]})
 
     analyzer = make_analyzer(handler)
-    fat = [note() | {'padding': 'x' * 4000} for _ in range(40)]
+    # Many extracts, each with a long claim, spread over many pages.
+    fat = []
+    for index in range(40):
+        fat.append({'title': 'part %d' % index, 'coverage': 'fulltext', 'source_keys': ['A'],
+                    'sections': [{'heading': 'h', 'claims': [
+                        {'text': 'claim %d. ' % index + 'x' * 3000, 'kind': 'source',
+                         'evidence': [citation(index + 1)]}]}]})
     warnings = []
-    found = analyzer.discover_structure(paper(), fat, 'fulltext', 1, [], warnings)
-    assert found, 'a trimmed request should still produce a structure'
+    found = analyzer.discover_structure(paper(), fat, 'fulltext', 40, [], warnings)
+    assert found, 'a condensed request should still produce a structure'
     assert seen['chars'] <= analysis.MAX_INPUT_CHARS
-    assert any('预算所限' in warning for warning in warnings)
+    assert seen['extracts'] == 40, 'every extract must be represented, not trimmed away'
+    assert warnings == [] or not any('没有可用' in w for w in warnings)
+
+
+def test_condensing_keeps_the_pages_of_every_extract():
+    notes = [{'sections': [{'heading': 'h', 'claims': [
+        {'text': 'a claim', 'kind': 'source', 'evidence': [citation(7)]}]}]}]
+    condensed = analysis.condense_notes(notes)
+    assert condensed[0]['pages'] == [7]
+    assert condensed[0]['points'] == ['a claim']
+
+
+def test_condensing_shortens_the_claims():
+    notes = [{'sections': [{'heading': 'h', 'claims': [
+        {'text': 'x' * 900, 'kind': 'source', 'evidence': [citation(1)]}]}]}]
+    condensed = analysis.condense_notes(notes, per_claim=100)
+    assert len(condensed[0]['points'][0]) <= 100
+
+
+def test_condensing_skips_extracts_with_nothing_to_say():
+    notes = [{'sections': [{'heading': 'h', 'claims': []}]}]
+    assert analysis.condense_notes(notes) == []
+
+
+# --- the caption evidence the tool attaches itself ---------------------------
+
+def test_a_claim_naming_a_caption_gets_that_caption():
+    citations = [{'label': '图 2', 'key': 'A', 'page': 5,
+                  'quote': 'A framework mapped to the structure.', 'source': 'pdf'}]
+    attached = analysis.caption_evidence_for('图 2 的图注说该图映射了框架', citations)
+    assert attached and attached[0]['page'] == 5
+    assert 'label' not in attached[0], 'the label is not part of a citation'
+
+
+def test_a_claim_merely_mentioning_a_figure_gets_nothing():
+    """Attaching the caption there would lend it to a claim about the figure,
+    which this tool has not read."""
+    citations = [{'label': '图 2', 'key': 'A', 'page': 5, 'quote': 'q', 'source': 'pdf'}]
+    assert analysis.caption_evidence_for('如图 2 所示，框架分成三层', citations) == []
+
+
+def test_a_claim_about_another_figure_gets_nothing():
+    citations = [{'label': '图 2', 'key': 'A', 'page': 5, 'quote': 'q', 'source': 'pdf'}]
+    assert analysis.caption_evidence_for('图 5 的图注说这是流程', citations) == []
+
+
+def test_no_citations_means_nothing_attached():
+    assert analysis.caption_evidence_for('图 2 的图注说', []) == []
+    assert analysis.caption_evidence_for('', [{'label': '图 2'}]) == []
 
 
 # --- what the report ends up looking like ------------------------------------

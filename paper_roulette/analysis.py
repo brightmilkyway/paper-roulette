@@ -20,6 +20,7 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 import yaml
 
+from . import figures as figure_scan
 from .ledger import build_ledger, ledger_to_analysis_card
 
 MAX_SOURCE_CHARS = 90_000
@@ -331,6 +332,57 @@ def _validated_claims(raw: Any, verify, warnings: list[str], *, batch: bool = Fa
             warnings.append('跨文献论断已标为综合推断，不作为单篇原文陈述。')
         result.append({'text': text, 'kind': kind, 'evidence': verified})
     return result
+
+
+def condense_notes(notes, per_claim: int = 200) -> list[dict]:
+    """Every extract, reduced to its pages and the gist of each claim.
+
+    The structure pass needs to see how the argument moves across the whole
+    paper. Sending the full claims fits only a handful of chunks, which
+    means reading the opening and calling it the structure.
+    """
+    out = []
+    for note in notes or []:
+        if not isinstance(note, dict):
+            continue
+        pages, points = set(), []
+        for section in note.get('sections') or []:
+            if not isinstance(section, dict):
+                continue
+            for claim in section.get('claims') or []:
+                if not isinstance(claim, dict):
+                    continue
+                for piece in claim.get('evidence') or []:
+                    if isinstance(piece, dict):
+                        page = piece.get('page')
+                        if isinstance(page, int) and not isinstance(page, bool):
+                            pages.add(page)
+                line = ' '.join(str(claim.get('text') or '').split())
+                if line:
+                    points.append(line[:per_claim])
+        if points:
+            out.append({'pages': sorted(pages), 'points': points})
+    return out
+
+
+def caption_evidence_for(claim_text: str, citations: list) -> list[dict]:
+    """The caption a claim is explicitly about, as verified evidence.
+
+    Only when the claim names a caption — 「图 2 的图注」 — is the caption
+    attached. A claim that merely mentions a figure is left alone, because
+    attaching the caption there would lend the caption's authority to a
+    statement about the figure itself, which this tool has not read.
+    """
+    if not claim_text or not citations:
+        return []
+    found = []
+    for citation in citations:
+        label = str(citation.get('label') or '')
+        if not label:
+            continue
+        if re.search(re.escape(label) + r'\s*的?图注', claim_text):
+            found.append({key: value for key, value in citation.items() if key != 'label'})
+    return found
 
 
 def pages_in_notes(notes) -> set:
@@ -941,21 +993,25 @@ class Analyzer:
             probe = dict(data, verified_extracts_and_inferences=candidate)
             return len(_json(probe)) + len(STRUCTURE_TASK) + len(_SYSTEM) <= MAX_INPUT_CHARS - 200
 
-        # The extracts arrive unbounded and can run far past the request
-        # ceiling, so the pass spends a budget of its own. Every extract
-        # carries the page anchors, so a trimmed list still supports the
-        # structure; it just sees fewer of the middle moves.
-        picked = list(notes)
-        while picked and not fits(picked):
-            picked = picked[:max(1, len(picked) - 2)]
-        if not picked:
+        # Reconstructing an argument needs the shape of the whole paper, not
+        # rich detail from its first few pages. Trimming the full extracts
+        # from the tail meant the pass read the introduction and stopped:
+        # the steps never reached the method or the results, and a run that
+        # trimmed far enough found no structure at all. A condensed view of
+        # every extract fits the budget and covers the whole document.
+        condensed = condense_notes(notes)
+        if not condensed:
+            if warnings is not None:
+                warnings.append('摘录里没有可用于还原结构的论断。')
+            return []
+        if not fits(condensed):
+            # Still too large: drop points, keeping every extract present.
+            condensed = condense_notes(notes, per_claim=90)
+        if not fits(condensed):
             if warnings is not None:
                 warnings.append('题录过长，结构还原没有可用的证据预算。')
             return []
-        if len(picked) != len(notes) and warnings is not None:
-            warnings.append('结构还原只用了 %d/%d 段摘录（请求预算所限）。'
-                            % (len(picked), len(notes)))
-        data['verified_extracts_and_inferences'] = picked
+        data['verified_extracts_and_inferences'] = condensed
         try:
             raw = self._call('paper:structure', data, STRUCTURE_TASK, requests,
                              max_tokens=3000, reasoning='on')
@@ -1098,6 +1154,24 @@ class Analyzer:
         for index, chunk in enumerate(chunks):
             notes.extend(extract_with_split(chunk, str(index + 1)))
 
+        # What the text layer says about the figures. The scan reads text
+        # the evidence already holds, so it costs nothing extra, and no
+        # image is touched.
+        figure_scan_result = figure_scan.scan(evidence.get('pages') or [])
+        figure_brief = figure_scan.describe_for_model(figure_scan_result)
+        # Captions are verbatim text on a known page, so each one is offered
+        # as a citation the model can copy straight into evidence. A
+        # paraphrase of a caption cannot be checked; the caption itself can.
+        figure_citations = [
+            {'label': item['label'], 'key': key, 'page': item['page'],
+             'quote': item['caption'], 'source': 'pdf'}
+            for item in (figure_scan_result.get('items') or [])
+            if item.get('caption')
+        ]
+        for message in figure_scan_result.get('warnings') or []:
+            if message not in warnings:
+                warnings.append(message)
+
         # The paper's own argument, reconstructed from the page-anchored
         # extracts. Empty when the material cannot show one.
         structure = self.discover_structure(metadata, notes, coverage,
@@ -1133,8 +1207,18 @@ class Analyzer:
                     '无证据的作者观点必须 uncertain；隐含假设、跨学科迁移、库内潜在联系通常为 inference。'
                     'related_metadata 只有题录，联系只能是待核研究假设，不能编造相关论文的全文观点。'
                     '若仅元数据不得生成source。若无摘要/全文，明确说明无法判断研究内容。')
+        if figure_brief:
+            task += ('\n\n这篇论文有图表时，可以在论断里指明它属于哪一张：用「' +
+                     '图 N 的图注说……」这种说法，'
+                     '并把 **figure_caption_citations 里对应的那条引文原样复制到 evidence**'
+                     '（key、page、quote、source 四个字段照抄，quote 不要改写、不要翻译）——'
+                     '那是图注在原文里的逐字内容，能通过校验，所以这类论断按 source 处理，不要降级成 uncertain。'
+                     '**图本身没有被读取**，所以只能说图注怎么讲、正文哪一页提到它，'
+                     '不能描述图里画的是什么，也不能说「图显示」。')
         data = {'paper': metadata, 'coverage': coverage, 'question': question,
-                'verified_extracts_and_inferences': [], 'related_metadata_only': related_metadata}
+                'verified_extracts_and_inferences': [], 'related_metadata_only': related_metadata,
+                'figures_from_text_layer': figure_brief,
+                'figure_caption_citations': figure_citations}
         available = MAX_INPUT_CHARS - len(_SYSTEM) - len(task) - len(_json(data)) - 100
         note_budget = min(2600, max(200, available // max(len(notes), 1) - 4))
         bounded_notes = [_brief(note, note_budget) for note in notes]
@@ -1150,9 +1234,41 @@ class Analyzer:
         # Empty metadata-only analyses still make an honest model request, never a fake report.
         raw = self._call('paper:final', data, task, requests)
         sections = _sections(raw, verify_final, warnings, headings)
+        # A claim that names a caption gets that caption attached, checked
+        # the same way as any other citation. The model was paraphrasing the
+        # caption instead of quoting it, which left a well-grounded claim
+        # labelled uncertain; copying a known string is the tool's job.
+        if figure_citations:
+            # A caption is not an extract, so it is checked against the page
+            # it was read from rather than against the extract pool.
+            caption_corpus = {(key, 'pdf', page.get('page')): _norm(str(page.get('text') or ''))
+                              for page in (evidence.get('pages') or [])
+                              if isinstance(page, dict)}
+
+            def verify_caption(candidate):
+                text = caption_corpus.get((candidate.get('key'), candidate.get('source'),
+                                           candidate.get('page')), '')
+                return candidate if text and candidate.get('quote') in text else None
+
+            for section in sections:
+                for claim in section.get('claims') or []:
+                    if claim.get('evidence'):
+                        continue
+                    attached = [verify_caption(candidate)
+                                for candidate in caption_evidence_for(
+                                    str(claim.get('text') or ''), figure_citations)]
+                    attached = [item for item in attached if item]
+                    if not attached:
+                        continue
+                    claim['evidence'] = attached
+                    if claim.get('kind') == 'uncertain':
+                        # The claim is about a caption that is on the page,
+                        # so it is supported by text rather than a guess.
+                        claim['kind'] = 'source'
         audit = self._audit(requests)
         result = {'title': str(paper.get('title') or key), 'kind': 'paper', 'sections': sections,
                   'structure': structure,
+                  'figures': figure_scan.to_public(figure_scan_result),
                   'coverage': coverage, 'warnings': list(dict.fromkeys(warnings)), 'model': self._settings.model,
                   'provider': self._settings.provider, 'usage': audit['usage'], 'source_keys': [key],
                   'question': question, 'audit': audit, 'fingerprint': evidence.get('fingerprint'),
