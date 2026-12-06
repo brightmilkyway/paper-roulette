@@ -133,6 +133,10 @@ class ZoteroGateway:
         base = Path(root) if root else Path(__file__).resolve().parents[1] / "runtime-data"
         from .library_cache import LibraryCache
         self._disk = LibraryCache(base / "library-items.json")
+        # The list commands do not return abstracts, but Zotero's database
+        # holds them and reading them costs about eight milliseconds.
+        from .abstracts import AbstractReader
+        self._abstracts = AbstractReader()
 
     def _env(self):
         env = dict(os.environ)
@@ -200,6 +204,12 @@ class ZoteroGateway:
         """What the disk cache holds, for the status panel."""
         return self._disk.describe()
 
+    def abstract_status(self) -> dict:
+        """Whether abstracts can be read, and how many there are."""
+        status = self._abstracts.describe()
+        status["available"] = status.get("available", False)
+        return status
+
     def forget_library(self) -> None:
         """Drop the cached library list, in memory and on disk."""
         with self._lock:
@@ -226,7 +236,28 @@ class ZoteroGateway:
                 raise IntegrationError("文库列表含重复 key。", "incomplete_library")
             return result
         scope = "%s/%s" % (self.library["type"], self.library["id"])
-        return self._cached("items", refresh, load, disk_key=scope)
+        papers = self._cached("items", refresh, load, disk_key=scope)
+        return self._with_abstracts(papers)
+
+    def _with_abstracts(self, papers):
+        """Fill in the abstracts the list command does not carry.
+
+        This happens after the cache rather than inside the loader, because a
+        cache hit never calls the loader, and the list on disk was written
+        before abstracts were readable. Zotero's database holds them, and one
+        read-only query gets them all, so they are not fetched one item at a
+        time.
+        """
+        missing = [p["key"] for p in papers if not p.get("abstract")]
+        if not missing:
+            return papers
+        abstracts = self._abstracts.read(missing)
+        if not abstracts:
+            return papers
+        for paper in papers:
+            if not paper.get("abstract") and abstracts.get(paper["key"]):
+                paper["abstract"] = abstracts[paper["key"]]
+        return papers
 
     def collections(self, refresh=False):
         def load():
