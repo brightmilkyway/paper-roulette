@@ -28,6 +28,13 @@ class Store:
             CREATE TABLE IF NOT EXISTS picks(id TEXT PRIMARY KEY, external_id TEXT, title TEXT, journal TEXT, doi TEXT, date TEXT, source TEXT, url TEXT, abstract TEXT, kept INTEGER DEFAULT 0, zotero_key TEXT, created TEXT);
             CREATE TABLE IF NOT EXISTS bridges(id TEXT PRIMARY KEY, title TEXT, hypothesis TEXT, source_domain TEXT, target_domain TEXT,
                                                source_keys TEXT, target_keys TEXT, mappings TEXT, status TEXT, notes TEXT, created TEXT, updated TEXT);
+            CREATE TABLE IF NOT EXISTS corpora(id TEXT PRIMARY KEY, name TEXT, description TEXT, membership_mode TEXT,
+                                               sources TEXT, filters TEXT, operations TEXT,
+                                               corpus_version INTEGER, corpus_fingerprint TEXT,
+                                               created TEXT, updated TEXT);
+            CREATE TABLE IF NOT EXISTS corpus_items(corpus_id TEXT, work_id TEXT, zotero_key TEXT, doi TEXT,
+                                                   title TEXT, provenance TEXT, availability TEXT,
+                                                   PRIMARY KEY(corpus_id, work_id));
             ''')
             db.execute("UPDATE jobs SET status='interrupted',error='应用已重启，请重新运行任务。' WHERE status IN ('queued','running')")
 
@@ -192,6 +199,88 @@ class Store:
         with self.db() as db:
             db.execute('INSERT INTO subscriptions VALUES (?,?,?,?,?)', (sub_id, name, url, issn, now()))
         return {'id': sub_id, 'name': name, 'url': url, 'issn': issn}
+
+    # --- Corpora: the research material a task runs on -----------------------
+    #
+    # A corpus holds references, not copies: Zotero stays the source of truth
+    # and a paper deleted from Zotero disappears from the corpus rather than
+    # lingering as a duplicate of itself.
+
+    def save_corpus(self, data, members=None):
+        """Create or update a corpus. Returns the stored row."""
+        name = str(data.get('name') or '').strip()
+        if not name:
+            raise ValueError('研究集合需要名字。')
+        corpus_id = str(data.get('corpus_id') or '') or uuid.uuid4().hex
+        mode = str(data.get('membership_mode') or 'live')
+        if mode not in ('live', 'snapshot'):
+            raise ValueError('未知的成员模式：%s' % mode)
+        row = (corpus_id, name[:300], str(data.get('description') or '')[:2000], mode,
+               json.dumps(data.get('sources') or [], ensure_ascii=False),
+               json.dumps(data.get('filters') or {}, ensure_ascii=False),
+               json.dumps(data.get('operations') or [], ensure_ascii=False),
+               int(data.get('corpus_version') or 1),
+               str(data.get('corpus_fingerprint') or ''))
+        with self.db() as db:
+            existing = db.execute('SELECT id FROM corpora WHERE id=?', (corpus_id,)).fetchone()
+            if existing:
+                db.execute('UPDATE corpora SET name=?,description=?,membership_mode=?,sources=?,filters=?,'
+                           'operations=?,corpus_version=?,corpus_fingerprint=?,updated=? WHERE id=?',
+                           row[1:] + (now(), corpus_id))
+                if members is not None:
+                    db.execute('DELETE FROM corpus_items WHERE corpus_id=?', (corpus_id,))
+            else:
+                db.execute('INSERT INTO corpora VALUES (?,?,?,?,?,?,?,?,?,?,?)', row + (now(), now()))
+            if members is not None:
+                for member in members:
+                    db.execute('INSERT OR REPLACE INTO corpus_items VALUES (?,?,?,?,?,?,?)', (
+                        corpus_id, member.get('work_id'), member.get('zotero_key', ''),
+                        member.get('doi', ''), str(member.get('title') or '')[:1000],
+                        json.dumps(member.get('provenance') or [], ensure_ascii=False),
+                        json.dumps(member.get('availability') or {}, ensure_ascii=False)))
+        return self.corpus(corpus_id)
+
+    def corpus(self, corpus_id):
+        with self.db() as db:
+            row = db.execute('SELECT * FROM corpora WHERE id=?', (corpus_id,)).fetchone()
+            if not row:
+                return None
+            members = [dict(item) for item in db.execute(
+                'SELECT work_id, zotero_key, doi, title, provenance, availability '
+                'FROM corpus_items WHERE corpus_id=?', (corpus_id,))]
+        data = dict(row)
+        for field in ('sources', 'filters', 'operations'):
+            try:
+                data[field] = json.loads(data.get(field) or ('[]' if field != 'filters' else '{}'))
+            except ValueError:
+                data[field] = [] if field != 'filters' else {}
+        for member in members:
+            for field in ('provenance', 'availability'):
+                try:
+                    member[field] = json.loads(member.get(field) or '[]' if field == 'provenance' else '{}')
+                except ValueError:
+                    member[field] = [] if field == 'provenance' else {}
+        data['members'] = members
+        return data
+
+    def corpora(self):
+        with self.db() as db:
+            rows = [dict(row) for row in db.execute(
+                'SELECT id, name, description, membership_mode, corpus_version, corpus_fingerprint, '
+                'created, updated FROM corpora ORDER BY updated DESC')]
+        counts = {}
+        with self.db() as db:
+            for row in db.execute('SELECT corpus_id, COUNT(*) AS n FROM corpus_items GROUP BY corpus_id'):
+                counts[row['corpus_id']] = row['n']
+        for row in rows:
+            row['member_count'] = counts.get(row['id'], 0)
+        return rows
+
+    def delete_corpus(self, corpus_id):
+        with self.db() as db:
+            db.execute('DELETE FROM corpus_items WHERE corpus_id=?', (corpus_id,))
+            cursor = db.execute('DELETE FROM corpora WHERE id=?', (corpus_id,))
+        return cursor.rowcount > 0
 
     # --- Bridge Lab: cross-disciplinary transfer hypotheses -------------------
     #

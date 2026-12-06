@@ -1,0 +1,265 @@
+"""The source registry: where material comes from, and how it is fetched.
+
+Every feature that needs material goes through this. The point is that
+"expand a Zotero collection into papers" is written once, so a collection
+means the same thing whether it is being projected, reviewed, or drawn from.
+
+Each source resolves to the same shape — a map of work_id to member, plus a
+statement of how complete the answer is. Completeness is declared rather
+than assumed: a source that could not see everything it should says so, and
+the interface says so too. That is the same rule the rest of the project
+follows, where a truncated library is refused rather than sampled from.
+"""
+from __future__ import annotations
+
+import re
+
+from .corpus import CorpusMember, SourceRef, work_id_for
+
+KEY = re.compile(r'^[A-Z0-9]{8}$')
+
+
+class SourceError(Exception):
+    def __init__(self, message: str, code: str = 'source_error'):
+        self.message = str(message)
+        self.code = code
+        super().__init__(self.message)
+
+
+class ResolvedSource:
+    """What one source produced, and how far it can be trusted."""
+
+    __slots__ = ('members', 'warnings', 'complete', 'label')
+
+    def __init__(self, members=None, warnings=None, complete=True, label=''):
+        self.members = members or {}
+        self.warnings = warnings or []
+        self.complete = complete
+        self.label = label
+
+
+def _member(paper, provenance) -> CorpusMember:
+    """One paper as a corpus member, with what is known about its materials.
+
+    The availability table is what the capability check reads, so it is
+    filled in from the bibliographic record here rather than left to each
+    source to remember. The vector and fulltext rows are the exceptions:
+    only the index and the PDF reader can say, and they are filled in later
+    by whoever knows them.
+    """
+    key = str(paper.get('key') or '')
+    doi = str(paper.get('doi') or '')
+    availability = {
+        'metadata': bool(paper.get('title')),
+        'abstract': bool((paper.get('abstract') or '').strip()),
+        'vector': False,      # filled in by the caller that knows the index
+        'fulltext': False,    # only the PDF reader can say
+        'year': paper.get('year'),
+        'item_type': paper.get('item_type', ''),
+        'journal': bool((paper.get('journal') or '').strip()),
+        'tags': bool(paper.get('tags')),
+    }
+    return CorpusMember(
+        work_id=work_id_for(zotero_key=key, doi=doi),
+        zotero_key=key,
+        doi=doi,
+        title=str(paper.get('title') or ''),
+        provenance=[provenance],
+        availability=availability,
+    )
+
+
+class SourceRegistry:
+    """Resolves a source into members."""
+
+    def __init__(self, gateway, store=None, atlas=None):
+        self.gateway = gateway
+        self.store = store
+        #: An optional callable returning {cluster_id: [keys]} for the current
+        #: Atlas computation. Supplied by the caller rather than imported, so
+        #: this module does not depend on the map's internals.
+        self.atlas = atlas
+
+    def resolve(self, source, keys_hint=None) -> ResolvedSource:
+        """Fetch one source's members."""
+        if isinstance(source, dict):
+            source = SourceRef(**source)
+        handler = {
+            'zotero_all': self._zotero_all,
+            'zotero_collection': self._zotero_collection,
+            'atlas_cluster': self._atlas_cluster,
+            'venue': self._venue,
+            'manual': self._manual,
+            'corpus': self._corpus,
+            'history': self._history,
+        }.get(source.source_type)
+        if handler is None:
+            raise SourceError('未知的来源类型：%s' % source.source_type, 'unknown_source')
+        return handler(source, keys_hint)
+
+    # --- the sources --------------------------------------------------------
+
+    def _zotero_all(self, source, keys_hint):
+        papers = self.gateway.items()
+        provenance = {'source_type': 'zotero_all', 'source_id': '', 'label': '全库'}
+        members = {}
+        for paper in papers:
+            member = _member(paper, provenance)
+            if member.work_id:
+                members[member.work_id] = member
+        return ResolvedSource(members, label='全库')
+
+    def _zotero_collection(self, source, keys_hint):
+        papers = self.gateway.items()
+        wanted = set()
+        for key in (source.source_id or '').split(','):
+            key = key.strip()
+            if key:
+                wanted.add(key)
+        if not wanted:
+            raise SourceError('没有指定合集。', 'empty_source')
+        provenance = {'source_type': 'zotero_collection', 'source_id': source.source_id,
+                      'label': source.label or 'Zotero 合集'}
+        members = {}
+        for paper in papers:
+            collections = set(paper.get('collections') or [])
+            if collections & wanted:
+                member = _member(paper, provenance)
+                if member.work_id:
+                    members[member.work_id] = member
+        return ResolvedSource(members, label=provenance['label'])
+
+    def _atlas_cluster(self, source, keys_hint):
+        """A partition of the semantic map.
+
+        A partition is not a durable object: it is the output of one
+        clustering run, and the cluster numbers move when the parameters
+        change. So the source id carries the signature of the computation it
+        came from, and the caller is expected to freeze the member list when
+        it saves a corpus. That is how an unstable result becomes a stable
+        reference.
+        """
+        if self.atlas is None:
+            raise SourceError('语义地图尚未就绪，无法取用分区。', 'atlas_unavailable')
+        try:
+            cluster_id = int(str(source.source_id).split('@')[0])
+        except (TypeError, ValueError):
+            raise SourceError('分区编号无法识别。', 'bad_cluster') from None
+        buckets = self.atlas()
+        if cluster_id not in buckets:
+            available = sorted(buckets)
+            raise SourceError('分区 %d 在当前计算中不存在（现有分区：%s）。'
+                              % (cluster_id, '、'.join(str(a) for a in available) or '无'),
+                              'cluster_missing')
+        papers = {p['key']: p for p in self.gateway.items()}
+        provenance = {'source_type': 'atlas_cluster', 'source_id': source.source_id,
+                      'label': source.label or ('Atlas 分区 %d' % (cluster_id + 1))}
+        members = {}
+        missing = 0
+        for key in buckets[cluster_id]:
+            paper = papers.get(key)
+            if paper is None:
+                missing += 1
+                continue
+            member = _member(paper, provenance)
+            if member.work_id:
+                members[member.work_id] = member
+        warnings = []
+        if missing:
+            warnings.append('%d 篇已不在文库中，未计入。' % missing)
+        return ResolvedSource(members, warnings=warnings, complete=not missing,
+                              label=provenance['label'])
+
+    def _venue(self, source, keys_hint):
+        """Papers from one publication venue.
+
+        Venues are fragmented: this library has 328 of them and most hold a
+        handful of papers. The interface has to say how many there are, or
+        the user will think the filter is broken.
+        """
+        venue = (source.source_id or '').strip()
+        if not venue:
+            raise SourceError('没有指定刊物。', 'empty_source')
+        papers = self.gateway.items()
+        provenance = {'source_type': 'venue', 'source_id': venue,
+                      'label': source.label or venue}
+        members = {}
+        without_venue = 0
+        for paper in papers:
+            name = str(paper.get('journal') or '').strip()
+            if not name:
+                without_venue += 1
+                continue
+            if name.casefold() != venue.casefold():
+                continue
+            member = _member(paper, provenance)
+            if member.work_id:
+                members[member.work_id] = member
+        warnings = []
+        if without_venue:
+            warnings.append('%d 篇没有刊名，未参与刊物筛选。' % without_venue)
+        if len(members) <= 5:
+            warnings.append('该刊物只有 %d 篇。' % len(members))
+        return ResolvedSource(members, warnings=warnings, label=provenance['label'])
+
+    def _manual(self, source, keys_hint):
+        """Papers the user picked by hand."""
+        keys = list(keys_hint or [])
+        papers = {p['key']: p for p in self.gateway.items()}
+        provenance = {'source_type': 'manual', 'source_id': source.source_id,
+                      'label': source.label or '手动选择'}
+        members = {}
+        missing = 0
+        for key in keys:
+            paper = papers.get(key)
+            if paper is None:
+                missing += 1
+                continue
+            member = _member(paper, provenance)
+            if member.work_id:
+                members[member.work_id] = member
+        warnings = ['%d 篇已不在文库中，未计入。' % missing] if missing else []
+        return ResolvedSource(members, warnings=warnings, complete=not missing,
+                              label=provenance['label'])
+
+    def _corpus(self, source, keys_hint):
+        """An existing corpus, used as a source."""
+        if self.store is None:
+            raise SourceError('没有可用的存储。', 'no_store')
+        corpus = self.store.corpus(source.source_id)
+        if corpus is None:
+            raise SourceError('研究集合不存在。', 'corpus_missing')
+        provenance = {'source_type': 'corpus', 'source_id': source.source_id,
+                      'label': source.label or corpus.get('name') or '已有研究集合'}
+        members = {}
+        for record in corpus.get('members') or []:
+            member = CorpusMember(
+                work_id=record.get('work_id', ''),
+                zotero_key=record.get('zotero_key', ''),
+                doi=record.get('doi', ''),
+                title=record.get('title', ''),
+                provenance=[provenance] + list(record.get('provenance') or []),
+                availability=dict(record.get('availability') or {}))
+            if member.work_id:
+                members[member.work_id] = member
+        return ResolvedSource(members, label=provenance['label'])
+
+    def _history(self, source, keys_hint):
+        """A previous draw or visit, used as a source."""
+        if self.store is None:
+            raise SourceError('没有可用的存储。', 'no_store')
+        papers = {p['key']: p for p in self.gateway.items()}
+        provenance = {'source_type': 'history', 'source_id': source.source_id,
+                      'label': source.label or '抽取记录'}
+        members = {}
+        for row in self.store.history(limit=200):
+            if row.get('kind') != (source.source_id or 'draw'):
+                continue
+            key = str(row.get('paper_key') or '')
+            paper = papers.get(key)
+            if paper is None:
+                continue
+            member = _member(paper, provenance)
+            if member.work_id:
+                members[member.work_id] = member
+        return ResolvedSource(members, label=provenance['label'])
