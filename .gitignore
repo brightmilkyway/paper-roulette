@@ -23,6 +23,9 @@ Thumbs.db
 desktop.ini
 
 # 凭据与本地配置（绝不入库）
+# config.json 是「设置」页写下的文件，可能含 API 密钥。仓库是公开的，
+# 这一行丢掉就等于把用户的密钥推上 GitHub。
+config.json
 .env
 .env.*
 *.local.yaml

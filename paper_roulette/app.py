@@ -19,6 +19,7 @@ from .store import Store
 from . import journals
 from . import item_types
 from . import words as words_module
+from . import settings
 from . import attach
 from . import figures
 from .corpus import SourceRef
@@ -31,7 +32,15 @@ from .zotero import ZoteroGateway, IntegrationError
 from .analysis import Analyzer, AnalysisError
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA = Path(os.environ.get('PAPER_ROULETTE_DATA_DIR', ROOT / 'runtime-data'))
+# The settings file is consulted after the environment, so an exported
+# variable still wins and a value saved in the interface takes over from
+# the default.
+DATA = Path(settings.value_of('data.dir') or (ROOT / 'runtime-data'))
+
+# One place rather than a dozen: modules that read a path from the
+# environment, and the worker processes that inherit it, all see what was
+# saved on the settings page. Anything exported for this run still wins.
+settings.apply_to_environment()
 KEY = re.compile(r'^[A-Z0-9]{8}$')
 MODES = {'random', 'collection', 'forgotten', 'distant', 'related', 'type',
          'extreme', 'words'}
@@ -201,7 +210,7 @@ def report_markdown(report):
 
 
 def create_app(gateway=None, analyzer=None, store=None):
-    demo_mode = os.environ.get('PAPER_ROULETTE_DEMO', '').strip().lower() in ('1', 'true', 'yes', 'on')
+    demo_mode = str(settings.value_of('app.demo') or '').strip().lower() in ('1', 'true', 'yes', 'on')
     if demo_mode and (gateway is None or analyzer is None):
         from .demo import DemoAnalyzer, DemoGateway
         gateway = gateway or DemoGateway()
@@ -746,6 +755,67 @@ def create_app(gateway=None, analyzer=None, store=None):
         return {'ok': True, 'written': written, 'steps': done,
                 'failures': failures,
                 'note': '已写入 Zotero；在库中按标签「%s」可以找到它们。' % attach.TAG}
+
+    def _rebuild_analyzer():
+        """The analyzer reads the AI endpoint when it is built, so a change
+        to those settings needs a new one or the page would claim to be live
+        while the old endpoint was still in use."""
+        demo = str(settings.value_of('app.demo') or '').strip().lower() in ('1', 'true', 'yes', 'on')
+        app.state.analyzer = DemoAnalyzer() if demo else Analyzer()
+
+    @app.get('/api/settings')
+    def read_settings():
+        """Every setting, its current value, and where that value came from."""
+        return settings.describe()
+
+    @app.post('/api/settings')
+    def write_settings(body: dict = Body(default={})):
+        """Save settings.
+
+        An empty value clears one, putting the environment or the default
+        back in charge. A secret that is not sent is left alone, so saving
+        the page without retyping the key does not erase it.
+        """
+        try:
+            result = settings.save(body.get('values') or {})
+        except settings.SettingsError as exc:
+            raise HTTPException(400, str(exc))
+        settings.refresh_live()
+        if any(key.startswith('ai.') for key in result['saved']):
+            _rebuild_analyzer()
+        payload = settings.describe()
+        payload.update(result)
+        payload['note'] = ('已保存。带「需重启」的项在重启后生效。'
+                           if result['needs_restart'] else '已保存，并且立即生效。')
+        return payload
+
+    @app.post('/api/settings/test')
+    def test_settings(body: dict = Body(default={})):
+        """Ask the configured AI endpoint for one tiny answer.
+
+        A settings page that only stores values leaves someone guessing
+        whether they typed them right; this answers that before they spend
+        a long analysis finding out.
+        """
+        try:
+            analyzer = Analyzer()
+        except Exception as exc:
+            return {'ok': False, 'message': '无法建立 AI 客户端：%s' % str(exc)[:200]}
+        problem = getattr(analyzer._settings, 'problem', '')
+        if problem:
+            return {'ok': False, 'message': problem}
+        try:
+            answer = analyzer.call_json(
+                '把下面这句话原样放进 JSON 的 echo 字段，不要做别的。',
+                {'sentence': '连接正常'}, stage='settings_test', max_tokens=200)
+        except Exception as exc:
+            return {'ok': False, 'message': '调用失败：%s' % str(exc)[:300]}
+        settings_now = analyzer._settings
+        return {'ok': True,
+                'message': '连接正常：%s / %s' % (settings_now.base_url, settings_now.model),
+                'model': settings_now.model,
+                'base_url': settings_now.base_url,
+                'echo': str((answer or {}).get('echo', ''))[:60]}
 
     @app.post('/api/topics')
     def save_topic(body: Topic):

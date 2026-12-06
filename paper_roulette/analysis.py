@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit, urlunsplit
+from . import settings
 
 import httpx
 import yaml
@@ -182,12 +183,15 @@ def _endpoint(base: str) -> str:
 def _load_settings(env: Mapping[str, str]) -> _Settings:
     """Resolve the AI endpoint, model and key.
 
-    Three sources, in priority order:
+    Four sources, in priority order:
     1. ``PAPER_ROULETTE_AI_BASE_URL`` / ``_MODEL`` / ``_API_KEY`` environment
-       variables — the portable way to configure this.
-    2. A YAML provider file pointed at by ``PAPER_ROULETTE_AI_CONFIG``. It may
+       variables — the deliberate, per-run override.
+    2. What was saved on the settings page. This is the rung that matters to
+       anyone who does not run DeepSeek Harness: without it the tool has no
+       way to be given an endpoint at all.
+    3. A YAML provider file pointed at by ``PAPER_ROULETTE_AI_CONFIG``. It may
        either be a full provider map or a file with a ``providers:`` section.
-    3. A DeepSeek Harness profile, used automatically when present.
+    4. A DeepSeek Harness profile, used automatically when present.
     """
     provider_name = str(env.get('PAPER_ROULETTE_AI_PROVIDER') or 'deepseek-backup')
     provider: dict = {}
@@ -210,10 +214,14 @@ def _load_settings(env: Mapping[str, str]) -> _Settings:
         elif found:
             provider = found[provider_name] = next(iter(found.values()))
 
-    base = str(env.get('PAPER_ROULETTE_AI_BASE_URL') or provider.get('baseURL') or '')
-    model = str(env.get('PAPER_ROULETTE_AI_MODEL') or provider.get('model') or 'deepseek-flash').strip()
+    saved = lambda name: settings.value_of(name) or ''
+    base = str(env.get('PAPER_ROULETTE_AI_BASE_URL') or saved('ai.base_url')
+               or provider.get('baseURL') or '')
+    model = str(env.get('PAPER_ROULETTE_AI_MODEL') or saved('ai.model')
+                or provider.get('model') or 'deepseek-flash').strip()
     key_name = provider.get('apiKeyEnv')
-    key = env.get('PAPER_ROULETTE_AI_API_KEY') or (env.get(key_name) if isinstance(key_name, str) else '')
+    key = (env.get('PAPER_ROULETTE_AI_API_KEY') or saved('ai.api_key')
+           or (env.get(key_name) if isinstance(key_name, str) else ''))
     if not key and isinstance(key_name, str):
         # A provider file may carry the key inline, or name an env var that the
         # harness profile resolves.
@@ -226,10 +234,10 @@ def _load_settings(env: Mapping[str, str]) -> _Settings:
         key = ''
     problem = ''
     if not base:
-        problem = ('未找到 AI 服务地址；请设置 PAPER_ROULETTE_AI_BASE_URL，'
-                   '或用 PAPER_ROULETTE_AI_CONFIG 指向一个 provider 配置文件。')
+        problem = ('未配置 AI 服务地址。可以在「设置」页填写，'
+                   '或设置 PAPER_ROULETTE_AI_BASE_URL。')
     elif not key.strip():
-        problem = 'AI 凭据未配置；请设置 PAPER_ROULETTE_AI_API_KEY。'
+        problem = '未配置 AI 密钥。可以在「设置」页填写，或设置 PAPER_ROULETTE_AI_API_KEY。'
     elif not model:
         problem = 'AI 模型名为空。'
     return _Settings(base_url=_base_url(base) if base else '', model=model,

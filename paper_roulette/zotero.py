@@ -12,6 +12,7 @@ import subprocess
 import threading
 import time
 from html import unescape
+from . import settings
 
 
 class IntegrationError(Exception):
@@ -133,8 +134,10 @@ def _unreadable_pdf(exc):
 
 class ZoteroGateway:
     def __init__(self, cli=None, tool_python=None, *, library=None, timeout=120):
-        self.cli = str(cli or os.environ.get("PAPER_ROULETTE_ZOTERO_CLI") or Path.home() / ".local/bin/zotero-cli.exe")
-        self.tool_python = str(tool_python or os.environ.get("PAPER_ROULETTE_TOOL_PYTHON") or Path.home() / "AppData/Roaming/uv/tools/zotero-mcp-server/Scripts/python.exe")
+        self.cli = str(cli or settings.value_of('zotero.cli')
+                        or Path.home() / ".local/bin/zotero-cli.exe")
+        self.tool_python = str(tool_python or settings.value_of('zotero.tool_python')
+                               or Path.home() / "AppData/Roaming/uv/tools/zotero-mcp-server/Scripts/python.exe")
         self.library = library or {"type": "user", "id": 0}
         if self.library.get("type") not in ("user", "group") or not isinstance(self.library.get("id"), int) or self.library["id"] < 0:
             raise IntegrationError("无效的文库身份。")
@@ -144,8 +147,8 @@ class ZoteroGateway:
         # Listing the library costs about three seconds of process startup
         # whatever it returns, and the list only changes when the user changes
         # their library, so it is worth keeping between runs of the app.
-        root = os.environ.get("PAPER_ROULETTE_DATA_DIR")
-        base = Path(root) if root else Path(__file__).resolve().parents[1] / "runtime-data"
+        base = Path(settings.value_of('data.dir')
+                    or Path(__file__).resolve().parents[1] / "runtime-data")
         from .library_cache import LibraryCache
         self._disk = LibraryCache(base / "library-items.json")
         # The list commands do not return abstracts, but Zotero's database
@@ -154,8 +157,21 @@ class ZoteroGateway:
         self._abstracts = AbstractReader()
 
     def _env(self):
+        """The environment for a child process.
+
+        The child inherits this process's environment, with values saved on
+        the settings page layered on top. A worker never sees the settings
+        file, so without this a worker would read the Zotero index at the
+        default paths while the app used the configured ones.
+
+        The settings are added with `setdefault`, so anything already
+        exported for this run wins — that is the same precedence the rest
+        of the tool uses.
+        """
         env = dict(os.environ)
         env.update(PYTHONIOENCODING="utf-8", ZOTERO_LIBRARY_TYPE=self.library["type"], ZOTERO_LIBRARY_ID=str(self.library["id"]))
+        for name, value in settings.env_for_child().items():
+            env.setdefault(name, value)
         return env
 
     def _run_json(self, argv, *, input_text=None):
