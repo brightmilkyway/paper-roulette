@@ -558,6 +558,26 @@ class ZoteroGateway:
             status["warnings"].append(str(exc))
         return status
 
+    def indexed_keys(self):
+        """The papers that have a semantic vector, as a set of Zotero keys.
+
+        The index covers the whole library normally, so this is usually
+        every paper. It is read rather than assumed, because the index can
+        be rebuilt without the application being restarted, and the
+        capability check has to reflect what is actually there.
+        """
+        cached = getattr(self, '_indexed_keys_cache', None)
+        if cached is not None:
+            return cached
+        items = self.items()
+        payload = self._run_json(
+            [self.tool_python, str(Path(__file__).with_name("semantic_worker.py"))],
+            input_text=json.dumps({"operation": "status", "library": self.library,
+                                    "allowed_keys": [p["key"] for p in items]}))
+        keys = set(payload.get("indexed_keys") or [])
+        self._indexed_keys_cache = keys
+        return keys
+
     def find_by_doi(self, doi):
         """Exact DOI lookup. Plain `search <doi>` is a fuzzy cross-field match and
         must not be used for deduplication."""

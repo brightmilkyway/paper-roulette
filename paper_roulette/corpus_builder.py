@@ -19,7 +19,8 @@ FILTER_KEYS = ('year_from', 'year_to', 'item_types', 'journal', 'query',
 
 
 class CorpusBuilder:
-    def __init__(self, registry: SourceRegistry, gateway=None, atlas_clusters=None):
+    def __init__(self, registry: SourceRegistry, gateway=None, atlas_clusters=None,
+                 indexed_keys=None):
         self.registry = registry
         self.gateway = gateway
         #: A callable returning {cluster_id: [keys]} for the current Atlas
@@ -28,6 +29,10 @@ class CorpusBuilder:
         self.atlas_clusters = atlas_clusters
         if atlas_clusters is not None:
             self.registry.atlas = atlas_clusters
+        #: The papers that have a semantic vector. The registry cannot know
+        #: this; the index can. Without it the capability check would say
+        #: that no paper can be projected, which is the opposite of the truth.
+        self.indexed_keys = indexed_keys or (lambda: set())
 
     # --- the pieces ---------------------------------------------------------
 
@@ -45,7 +50,19 @@ class CorpusBuilder:
             if not result.complete:
                 complete = False
         members = apply_operations(resolved, operations)
+        self.mark_vectors(members)
         return members, warnings, complete
+
+    def mark_vectors(self, members: dict) -> None:
+        """Record which members have a semantic vector."""
+        try:
+            keys = self.indexed_keys()
+        except Exception:
+            keys = set()
+        if not keys:
+            return
+        for member in members.values():
+            member.availability['vector'] = member.zotero_key in keys
 
     def apply_filters(self, members: dict, filters: dict) -> tuple:
         """Apply the conditions. Returns (kept, dropped_count, notes)."""

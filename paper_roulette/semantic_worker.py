@@ -142,6 +142,11 @@ def run(payload):
                 coverage=len(indexed) / len(allowed) if allowed else 0.0, warnings=warnings, metric="cosine_distance", library=library,
                 available=True, collection=collection.name)
     if status_only:
+        # Which items are in the index, not only how many. The capability
+        # check needs to say per paper whether it can be projected, and a
+        # count cannot answer that.
+        base["indexed_keys"] = sorted(indexed)
+        base["missing_keys"] = sorted(allowed - indexed)
         return base
 
     # One vector per paper: the mean of its chunk vectors, normalised. This is

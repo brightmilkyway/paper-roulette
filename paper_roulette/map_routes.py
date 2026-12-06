@@ -300,4 +300,33 @@ def register(app, gateway, store, runner=None, cache_ttl=CACHE_TTL):
                                        "methods": list(map_projection.METHODS),
                                        "cluster_modes": list(map_projection.CLUSTER_MODES)})
 
+    def current_clusters(gateway, compute=False):
+        """The partitions of the current computation, as {cluster_id: [keys]}.
+
+        A partition is not a durable object: it is the output of one
+        clustering run, and the cluster numbers move when the parameters
+        change. So anything that refers to a partition has to refer to this
+        particular computation. The caller freezes the member list when it
+        saves, and that is what turns an unstable result into a stable
+        reference.
+
+        With `compute` false this returns whatever has already been
+        computed, which may be nothing. With it true the map is built if it
+        has to be, which takes about a hundred seconds the first time.
+        """
+        with lock:
+            value = cache.get("value")
+        if not value and compute:
+            try:
+                value = build(DEFAULT_K, False, "umap", "kmeans", 30)
+            except HTTPException:
+                return {}
+        if not value:
+            return {}
+        buckets: dict = {}
+        for point in value.get("points") or []:
+            buckets.setdefault(int(point.get("cluster", -1)), []).append(point.get("key"))
+        return {key: [k for k in keys if k] for key, keys in buckets.items()}
+
+    app.state.current_clusters = current_clusters
     return app

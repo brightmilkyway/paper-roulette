@@ -19,6 +19,9 @@ from .store import Store
 from . import journals
 from . import item_types
 from . import words as words_module
+from .corpus import SourceRef
+from .corpus_builder import CorpusBuilder, enrich_availability
+from .sources import SourceError, SourceRegistry
 from . import export as export_module
 from .bridge import BridgeError, bridge_summary, review_question as bridge_review_question, validate_bridge
 from .zotero import ZoteroGateway, IntegrationError
@@ -394,6 +397,125 @@ def create_app(gateway=None, analyzer=None, store=None):
                 paper['distance'] = chosen['distance']
             s.event(paper['key'], 'draw', {'mode': params.mode, 'candidates': count, 'distance': chosen.get('distance')})
             return {'paper': paper, 'candidates': count, 'feedback': s.feedback(paper['key']), 'semantic': {k: v for k, v in detail.items() if k != 'items'}}
+
+    def corpus_builder():
+        """The builder that turns sources into material.
+
+        The Atlas clusters come from the map module's current computation.
+        They are not passed in as data but as a callable, so a corpus that
+        references a partition takes the result that is already computed
+        rather than triggering another projection, which takes a hundred
+        seconds.
+        """
+        builder = getattr(app.state, 'corpus_builder', None)
+        if builder is None:
+            def atlas_clusters():
+                """The partitions of the current map computation.
+
+                Taken from the map module's cached result. If nothing has
+                been computed yet, the map is built once: a corpus that
+                references a partition is asking for one, and the first
+                computation takes about a hundred seconds.
+                """
+                reader = getattr(app.state, 'current_clusters', None)
+                if reader is None:
+                    return {}
+                try:
+                    buckets = reader(g)
+                    if not buckets:
+                        buckets = reader(g, compute=True)
+                    return buckets
+                except Exception:
+                    return {}
+
+            builder = CorpusBuilder(SourceRegistry(g, store=s), g,
+                                    atlas_clusters=atlas_clusters,
+                                    indexed_keys=indexed_keys)
+            app.state.corpus_builder = builder
+        return builder
+
+    def indexed_keys():
+        """The papers that have a semantic vector.
+
+        The index covers the whole library, so this is normally every paper.
+        It is read rather than assumed, because the index can be rebuilt
+        without the application being restarted, and the capability check
+        has to reflect what is actually there.
+        """
+        try:
+            return g.indexed_keys()
+        except Exception:
+            return set()
+
+    @app.get('/api/corpora')
+    def list_corpora():
+        rows = s.corpora()
+        for row in rows:
+            row['corpus_id'] = row.pop('id', '')
+        return {'corpora': rows}
+
+    @app.get('/api/corpora/{corpus_id}')
+    def get_corpus(corpus_id: str):
+        row = s.corpus(corpus_id)
+        if row is None:
+            raise HTTPException(404, '研究集合不存在。')
+        row['corpus_id'] = row.pop('id', corpus_id)
+        row['member_count'] = len(row.get('members') or [])
+        return row
+
+    @app.post('/api/corpora')
+    def create_corpus(body: dict = Body(default={})):
+        """Save a body of material the user assembled."""
+        name = str(body.get('name') or '').strip()
+        if not name:
+            raise HTTPException(422, '研究集合需要名字。')
+        builder = corpus_builder()
+        try:
+            corpus = builder.build(
+                body.get('sources') or [], body.get('operations') or [],
+                body.get('filters') or {}, name=name,
+                description=str(body.get('description') or ''),
+                membership_mode=str(body.get('membership_mode') or 'live'))
+        except SourceError as exc:
+            raise HTTPException(422, exc.message) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        record = {'corpus_id': corpus.corpus_id, 'name': corpus.name,
+                  'description': corpus.description, 'membership_mode': corpus.membership_mode,
+                  'sources': [s.to_json() for s in corpus.sources], 'filters': corpus.filters,
+                  'operations': corpus.operations, 'corpus_version': corpus.corpus_version,
+                  'corpus_fingerprint': corpus.corpus_fingerprint}
+        stored = s.save_corpus(record, corpus.members)
+        stored['corpus_id'] = stored.pop('id', corpus.corpus_id)
+        stored['warnings'] = getattr(corpus, 'warnings', [])
+        stored['member_count'] = len(corpus.members)
+        return stored
+
+    @app.post('/api/corpora/preview')
+    def preview_corpus(body: dict = Body(default={})):
+        """What a combination would produce, without saving it.
+
+        This is what the material picker calls while the user is choosing,
+        so the number they see is the number they get.
+        """
+        builder = corpus_builder()
+        try:
+            preview = builder.preview(body.get('sources') or [], body.get('operations') or [],
+                                      body.get('filters') or {},
+                                      keys_hint=body.get('manual_keys'))
+        except SourceError as exc:
+            raise HTTPException(422, exc.message) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        result = preview.to_json()
+        result['multi_source'] = getattr(preview, 'multi_source', 0)
+        return result
+
+    @app.delete('/api/corpora/{corpus_id}')
+    def delete_corpus(corpus_id: str):
+        if not s.delete_corpus(corpus_id):
+            raise HTTPException(404, '研究集合不存在。')
+        return {'deleted': corpus_id}
 
     @app.get('/api/words')
     def word_cloud(collection: str = '', limit: int = 120):
