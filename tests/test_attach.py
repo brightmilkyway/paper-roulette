@@ -325,6 +325,69 @@ def test_the_pointer_says_so_when_nothing_names_the_paper():
     assert '没有单独点名这篇' in body
 
 
+# --- a deleted note is not an updateable one ----------------------------------
+
+def test_a_key_whose_note_is_gone_is_dropped():
+    stored = {'standalone': 'GONE0001', 'child': '', 'pointers': {}}
+    usable, dropped = attach.drop_stale(stored, {'OTHERKEY'})
+    assert usable['standalone'] == ''
+    assert dropped == ['GONE0001']
+
+
+def test_a_key_whose_note_is_there_is_kept():
+    stored = {'standalone': 'THERE001', 'child': '', 'pointers': {}}
+    usable, dropped = attach.drop_stale(stored, {'THERE001'})
+    assert usable['standalone'] == 'THERE001'
+    assert dropped == []
+
+
+def test_a_gone_pointer_is_dropped_and_a_live_one_is_kept():
+    stored = {'standalone': '', 'child': '',
+              'pointers': {'AAAA0001': 'GONE0002', 'BBBB0002': 'THERE002'}}
+    usable, dropped = attach.drop_stale(stored, {'THERE002'})
+    assert usable['pointers'] == {'BBBB0002': 'THERE002'}
+    assert dropped == ['GONE0002']
+
+
+def test_not_knowing_keeps_every_key():
+    """Guessing "deleted" would silently create duplicates, which is worse
+    than trying a key and reporting the failure."""
+    stored = {'standalone': 'MAYBE001', 'child': '', 'pointers': {'A': 'MAYBE002'}}
+    usable, dropped = attach.drop_stale(stored, None)
+    assert usable['standalone'] == 'MAYBE001'
+    assert usable['pointers'] == {'A': 'MAYBE002'}
+    assert dropped == []
+
+
+def test_dropping_leaves_the_rest_of_the_row_alone():
+    stored = {'standalone': 'GONE0001', 'child': 'THERE003',
+              'pointers': {'A': 'THERE004'}}
+    usable, dropped = attach.drop_stale(stored, {'THERE003', 'THERE004'})
+    assert usable['child'] == 'THERE003'
+    assert usable['pointers'] == {'A': 'THERE004'}
+    assert dropped == ['GONE0001']
+
+
+def test_a_dropped_key_turns_the_plan_into_a_create():
+    """The interface must not promise an update that will not happen."""
+    row = report(keys=('A', 'B'))
+    stale = {'standalone': 'GONE0001', 'pointers': {'A': 'GONE0002', 'B': 'GONE0003'}}
+    usable, _dropped = attach.drop_stale(stale, set())
+    plan = attach.plan(row, papers('A', 'B'), stored=usable)
+    assert all(step['action'] == 'create' for step in plan['steps'])
+
+
+def test_an_empty_stored_row_is_fine():
+    usable, dropped = attach.drop_stale({}, {'ANYTHING'})
+    assert dropped == []
+    assert usable.get('pointers') == {}
+
+
+def test_none_as_a_stored_row_is_fine():
+    usable, dropped = attach.drop_stale(None, set())
+    assert dropped == []
+
+
 # --- reading paper keys off a stored row --------------------------------------
 
 def test_paper_keys_come_back_from_a_json_string():

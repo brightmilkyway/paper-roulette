@@ -175,6 +175,39 @@ def pointer_body(report: dict, papers: list | None = None,
     return '\n'.join(lines)
 
 
+def drop_stale(stored: dict, live) -> tuple:
+    """Stored note keys with the ones no longer in the library removed.
+
+    A note the reader deleted is still in Zotero's Trash, where it accepts
+    an update and reports success while remaining invisible. So a stored
+    key is not proof the note exists, and using it produces a silent
+    no-op: the tool says it wrote something, and nothing appears.
+
+    `live` is the set of keys actually in the library, or None when that
+    could not be determined — in which case the keys are kept, because
+    guessing "deleted" would create duplicates.
+
+    Returns (usable, dropped) so the interface can say what it rebuilt.
+    """
+    stored = stored or {}
+    if live is None:
+        return dict(stored), []
+    usable = dict(stored)
+    dropped = []
+    for slot in ('child', 'standalone'):
+        key = usable.get(slot)
+        if key and key not in live:
+            usable[slot] = ''
+            dropped.append(key)
+    pointers = dict(usable.get('pointers') or {})
+    for paper_key, key in list(pointers.items()):
+        if key and key not in live:
+            pointers.pop(paper_key, None)
+            dropped.append(key)
+    usable['pointers'] = pointers
+    return usable, dropped
+
+
 def paper_keys_of(report: dict) -> list:
     keys = report.get('paper_keys') or []
     if isinstance(keys, str):

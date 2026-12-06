@@ -255,6 +255,17 @@ class ZoteroGateway:
             return list(data.get('notes') or [])
         return []
 
+    def live_note_keys(self, limit: int = 500) -> set:
+        """The note keys that are actually in the library.
+
+        A note in the Trash still accepts an update and still reports
+        success, so a key this tool wrote earlier is not proof the note is
+        there. Trashed notes are missing from this listing, which makes one
+        call enough to check every key at once.
+        """
+        return {str(note.get('key')) for note in self.notes_of(limit=limit)
+                if note.get('key')}
+
     def _check_library(self, record):
         scope = record.get("library")
         if scope and (scope.get("type"), str(scope.get("id"))) != (self.library["type"], str(self.library["id"])):

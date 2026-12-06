@@ -671,8 +671,15 @@ def create_app(gateway=None, analyzer=None, store=None):
         if row is None:
             raise HTTPException(404, '找不到这份报告。')
         papers = report_papers(row)
-        return attach.plan(row, papers, pointers=bool(pointers),
-                           stored=row.get('zotero_notes') or {})
+        stored = dict(row.get('zotero_notes') or {})
+        # Show what will really happen: a note the reader deleted would
+        # otherwise be promised as an update and turn into a quiet no-op.
+        try:
+            live = g.live_note_keys()
+        except IntegrationError:
+            live = None
+        stored, _dropped = attach.drop_stale(stored, live)
+        return attach.plan(row, papers, pointers=bool(pointers), stored=stored)
 
     @app.post('/api/reports/{report_id}/attach')
     def attach_report(report_id: str, body: dict = Body(default={})):
@@ -695,7 +702,15 @@ def create_app(gateway=None, analyzer=None, store=None):
         written = {'child': stored.get('child', ''),
                    'standalone': stored.get('standalone', ''),
                    'pointers': dict(stored.get('pointers') or {})}
-        done, failures = [], []
+        done, failures, recreated = [], [], []
+        # A note the reader deleted is still in Zotero's Trash, where it
+        # accepts an update and reports success while staying invisible.
+        # A key is only usable if the note is in the library.
+        try:
+            live = g.live_note_keys()
+        except IntegrationError:
+            live = None  # cannot tell; try the keys and report failures
+        written, recreated = attach.drop_stale(written, live)
         try:
             if len(useful) > 1:
                 note_title = attach.note_title(row.get('result') or {}, papers)
@@ -752,9 +767,12 @@ def create_app(gateway=None, analyzer=None, store=None):
             raise HTTPException(503, message)
 
         s.save_report_notes(report_id, written)
+        note = '已写入 Zotero；在库中按标签「%s」可以找到它们。' % attach.TAG
+        if recreated:
+            note += ('其中 %d 条原有笔记已不在 Zotero 中（多半是被删除了），'
+                     '这次重新建立。' % len(recreated))
         return {'ok': True, 'written': written, 'steps': done,
-                'failures': failures,
-                'note': '已写入 Zotero；在库中按标签「%s」可以找到它们。' % attach.TAG}
+                'failures': failures, 'recreated': recreated, 'note': note}
 
     def _rebuild_analyzer():
         """The analyzer reads the AI endpoint when it is built, so a change
