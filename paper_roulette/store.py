@@ -21,7 +21,7 @@ class Store:
             CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, paper_key TEXT, kind TEXT, created TEXT, payload TEXT);
             CREATE TABLE IF NOT EXISTS feedback(paper_key TEXT PRIMARY KEY, favorite INTEGER DEFAULT 0, read INTEGER DEFAULT 0, note TEXT DEFAULT '', updated TEXT);
             CREATE TABLE IF NOT EXISTS topics(id TEXT PRIMARY KEY, name TEXT, paper_keys TEXT, updated TEXT);
-            CREATE TABLE IF NOT EXISTS reports(id TEXT PRIMARY KEY, kind TEXT, paper_keys TEXT, result TEXT, created TEXT);
+            CREATE TABLE IF NOT EXISTS reports(id TEXT PRIMARY KEY, kind TEXT, paper_keys TEXT, result TEXT, created TEXT, snapshot TEXT, corpus_id TEXT);
             CREATE TABLE IF NOT EXISTS cache(id TEXT PRIMARY KEY, result TEXT, created TEXT);
             CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, kind TEXT, status TEXT, progress TEXT, result TEXT, error TEXT, created TEXT, updated TEXT);
             CREATE TABLE IF NOT EXISTS subscriptions(id TEXT PRIMARY KEY, name TEXT, url TEXT, issn TEXT, created TEXT);
@@ -37,6 +37,12 @@ class Store:
                                                    PRIMARY KEY(corpus_id, work_id));
             ''')
             db.execute("UPDATE jobs SET status='interrupted',error='应用已重启，请重新运行任务。' WHERE status IN ('queued','running')")
+            # Older databases have no snapshot column. Adding one is safe:
+            # the old rows keep working, they just have no snapshot.
+            for table, column, definition in (('reports', 'snapshot', 'TEXT'), ('reports', 'corpus_id', 'TEXT')):
+                columns = {row['name'] for row in db.execute('PRAGMA table_info(%s)' % table)}
+                if column not in columns:
+                    db.execute('ALTER TABLE %s ADD COLUMN %s %s' % (table, column, definition))
 
     @contextmanager
     def db(self):
@@ -84,18 +90,48 @@ class Store:
             db.execute('INSERT OR REPLACE INTO topics VALUES (?,?,?,?)', (topic_id, name, json.dumps(list(dict.fromkeys(keys))), now()))
         return {'id': topic_id, 'name': name, 'paper_keys': keys}
 
-    def report(self, kind, keys, result):
+    def report(self, kind, keys, result, snapshot=None, corpus_id=''):
+        """Save a report together with the material it was made from.
+
+        The snapshot is what makes the report answerable later: it says
+        which papers were in it, not only how many.
+        """
         report_id = uuid.uuid4().hex
         with self.db() as db:
-            db.execute('INSERT INTO reports VALUES (?,?,?,?,?)', (report_id, kind, json.dumps(keys), json.dumps(result, ensure_ascii=False), now()))
+            db.execute('INSERT INTO reports(id,kind,paper_keys,result,created,snapshot,corpus_id) '
+                       'VALUES (?,?,?,?,?,?,?)',
+                       (report_id, kind, json.dumps(keys),
+                        json.dumps(result, ensure_ascii=False), now(),
+                        json.dumps(snapshot, ensure_ascii=False) if snapshot else '',
+                        str(corpus_id or '')))
         return report_id
 
     def reports(self, report_id=None):
         with self.db() as db:
             if report_id:
                 row = db.execute('SELECT * FROM reports WHERE id=?', (report_id,)).fetchone()
-                return dict(row) | {'result': json.loads(row['result']), 'paper_keys': json.loads(row['paper_keys'])} if row else None
-            return [dict(x) | {'paper_keys': json.loads(x['paper_keys'])} for x in db.execute('SELECT id,kind,paper_keys,created FROM reports ORDER BY created DESC LIMIT 200')]
+                if not row:
+                    return None
+                data = dict(row)
+                data['result'] = json.loads(row['result'])
+                data['paper_keys'] = json.loads(row['paper_keys'])
+                try:
+                    data['snapshot'] = json.loads(row['snapshot']) if row['snapshot'] else {}
+                except (ValueError, IndexError):
+                    data['snapshot'] = {}
+                return data
+            rows = db.execute('SELECT id,kind,paper_keys,created,snapshot,corpus_id '
+                              'FROM reports ORDER BY created DESC LIMIT 200').fetchall()
+        out = []
+        for row in rows:
+            data = dict(row)
+            data['paper_keys'] = json.loads(row['paper_keys'])
+            try:
+                data['snapshot'] = json.loads(row['snapshot']) if row['snapshot'] else {}
+            except (ValueError, IndexError):
+                data['snapshot'] = {}
+            out.append(data)
+        return out
 
     def delete_event(self, event_id):
         with self.db() as db:

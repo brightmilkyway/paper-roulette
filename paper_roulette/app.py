@@ -20,6 +20,7 @@ from . import journals
 from . import item_types
 from . import words as words_module
 from .corpus import SourceRef
+from .snapshot import build_snapshot, snapshot_from_keys, compare_to_library, describe as describe_snapshot
 from .corpus_builder import CorpusBuilder, enrich_availability
 from .sources import SourceError, SourceRegistry
 from . import export as export_module
@@ -72,6 +73,9 @@ class AnalyzeRequest(BaseModel):
     question: str = Field(default='', max_length=3000)
     refresh: bool = False
     allow_cloud: bool = False
+    #: The corpus this analysis ran on. The snapshot records it so the
+    #: report can be traced back to the material it used.
+    corpus_id: str = ''
 
 
 class Subscription(BaseModel):
@@ -591,6 +595,34 @@ def create_app(gateway=None, analyzer=None, store=None):
     def discoveries():
         return {'history': s.history(), 'feedback': s.feedback(), 'topics': s.topics(), 'reports': s.reports()}
 
+    @app.get('/api/reports/{report_id}')
+    def report_detail(report_id: str):
+        """A report, with the material it was made from.
+
+        The snapshot outlives the papers in it, so this says which of them
+        are no longer in Zotero rather than leaving a gap with no
+        explanation.
+        """
+        row = s.reports(report_id)
+        if row is None:
+            raise HTTPException(404, '找不到这份报告。')
+        snapshot = row.get('snapshot') or {}
+        detail = {
+            'id': row['id'], 'kind': row['kind'], 'created': row['created'],
+            'paper_keys': row.get('paper_keys') or [],
+            'result': row.get('result') or {},
+            'snapshot': snapshot,
+            'snapshot_summary': describe_snapshot(snapshot),
+            'corpus_id': row.get('corpus_id') or '',
+        }
+        if snapshot:
+            try:
+                papers_by_key = {p['key']: p for p in g.items()}
+            except Exception:
+                papers_by_key = {}
+            detail['library_state'] = compare_to_library(snapshot, papers_by_key)
+        return detail
+
     @app.post('/api/topics')
     def save_topic(body: Topic):
         for key in body.keys:
@@ -671,6 +703,74 @@ def create_app(gateway=None, analyzer=None, store=None):
             raise
         return {'job_id': job_id}
 
+    def build_analysis_snapshot(body, report_keys, papers):
+        """What material this analysis ran on.
+
+        The snapshot holds the papers that were actually processed, not
+        the corpus they were selected from. An analysis of three papers out
+        of a corpus of eighty-seven is a report about three papers, and
+        saying otherwise would make the report's scope a claim it cannot
+        support.
+
+        The corpus is still recorded — its id and version — so the report
+        can be traced back to where the material came from, and so a
+        fingerprint of the corpus can be compared with the fingerprint of
+        what was used.
+        """
+        parameters = {'question': body.question}
+        processed = list(dict.fromkeys([str(p[0]) for p in papers if p and p[0]]))
+        corpus_id = ''
+        corpus_version = 0
+        corpus_members = []
+        if body.corpus_id:
+            corpus = s.corpus(body.corpus_id)
+            if corpus:
+                corpus_id = corpus['id']
+                corpus_version = corpus.get('corpus_version') or 0
+                corpus_members = list(corpus.get('members') or [])
+        if corpus_members:
+            wanted = set(processed)
+            members = [member for member in corpus_members
+                       if member.get('zotero_key') in wanted]
+            # Papers that were in the run but not in the corpus (a seed
+            # added on the fly, say) still belong in the snapshot.
+            known = {member.get('zotero_key') for member in members}
+            titles = {}
+            try:
+                titles = {p['key']: p.get('title', '') for p in g.items()}
+            except Exception:
+                pass
+            for key in processed:
+                if key not in known:
+                    members.append({'work_id': 'zotero:%s' % key, 'zotero_key': key,
+                                    'doi': '', 'title': titles.get(key, ''),
+                                    'provenance': [], 'availability': {}})
+            snapshot = build_snapshot(members, corpus_id=corpus_id,
+                                      corpus_version=corpus_version,
+                                      parameters=parameters, source='corpus')
+            # The snapshot's own fingerprint is about what this analysis
+            # used. The corpus it was selected from gets its own field, so
+            # the two are never confused: they differ whenever the
+            # analysis ran on part of the corpus, which is the usual case.
+            snapshot['source_corpus_fingerprint'] = corpus_fingerprint_of(corpus_members)
+            snapshot['corpus_member_count'] = len(corpus_members)
+            return snapshot
+        titles = {}
+        try:
+            titles = {p['key']: p.get('title', '') for p in g.items()}
+        except Exception:
+            pass
+        return snapshot_from_keys(processed or report_keys, parameters=parameters,
+                                   source='library', titles=titles)
+
+    def corpus_fingerprint_of(members):
+        from .corpus import fingerprint as compute
+        return compute([m.get('work_id', '') for m in members or [] if m.get('work_id')])
+
+    def snapshot_fingerprint(members):
+        from .corpus import fingerprint as compute
+        return compute([m.get('work_id', '') for m in members or [] if m.get('work_id')])
+
     def run_review(job_id, body):
         try:
             s.job_update(job_id, status='running', progress='准备论文材料')
@@ -745,8 +845,16 @@ def create_app(gateway=None, analyzer=None, store=None):
                         total[bucket] = total.get(bucket, 0) + value
                 result['usage_total'] = total
             report_keys = list(dict.fromkeys(k for card in cards for k in card.get('source_keys', [])))
-            report_id = s.report('batch' if len(papers) > 1 else 'paper', report_keys, result)
-            s.job_update(job_id, status='partial' if failures else 'completed', progress='报告已保存', result={'report_id': report_id, 'report': result})
+            # The snapshot records the material this report was made from,
+            # so that a year later it can still answer which papers those
+            # were. A fingerprint alone would only say whether two sets are
+            # the same, not which papers are in them.
+            snapshot = build_analysis_snapshot(body, report_keys, papers)
+            result['snapshot'] = snapshot
+            report_id = s.report('batch' if len(papers) > 1 else 'paper', report_keys, result,
+                                 snapshot=snapshot, corpus_id=body.corpus_id or '')
+            s.job_update(job_id, status='partial' if failures else 'completed', progress='报告已保存',
+                         result={'report_id': report_id, 'report': result, 'snapshot': snapshot})
         except Exception as exc:
             current = s.job(job_id)
             result = current.get('result', {}) if current else {}
