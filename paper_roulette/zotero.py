@@ -90,6 +90,21 @@ def _parse_collection_search(text):
     return entries
 
 
+def _note_key_from(data) -> str:
+    """The note key from a CLI answer, in any of the shapes it uses.
+
+    `_run_json` hands back the envelope's `data`, which for a note write is
+    either a dict with the key or just the confirmation text.
+    """
+    if isinstance(data, dict):
+        for key in ('note_key', 'key'):
+            value = data.get(key)
+            if isinstance(value, str) and value:
+                return value
+    match = re.search(r"[Nn]ote key[:\s]*`?([A-Z0-9]{8})`?", str(data or ''))
+    return match.group(1) if match else ""
+
+
 def _safe_error(message):
     message = str(message)
     message = re.sub(r"sk-[A-Za-z0-9_-]+", "[REDACTED]", message)
@@ -169,6 +184,60 @@ class ZoteroGateway:
 
     def _cli(self, *args):
         return self._run_json([self.cli, "--json", *map(str, args)])
+
+    # --- writing reports back -------------------------------------------------
+    #
+    # Everything here writes to the reader's library, so each one is only
+    # reached from an action they took. Zotero has to be running: reads go
+    # through SQLite and work with it closed, writes do not.
+
+    def create_child_note(self, item_key: str, title: str, body: str, tags=None) -> str:
+        """A note under an item. Returns the note's own key."""
+        args = ["notes", "create", "--item-key", item_key,
+                "--title", title or "Paper Roulette", "--text", "-"]
+        if tags:
+            args.extend(["--tags", ",".join(str(tag) for tag in tags)])
+        envelope = self._run_json([self.cli, "--json", *args], input_text=body)
+        return _note_key_from(envelope)
+
+    def update_note(self, note_key: str, body: str) -> str:
+        """Replace a note's text. The key is the note's own, not its parent's."""
+        envelope = self._run_json(
+            [self.cli, "--json", "notes", "update", "--item-key", note_key, "--text", "-"],
+            input_text=body)
+        return _note_key_from(envelope) or note_key
+
+    def create_standalone_note(self, title: str, body: str, tags=None) -> str:
+        """A note belonging to no item, for a report about a group of papers.
+
+        `zotero-cli notes create` cannot do this: it requires a parent. The
+        worker uses the same write resolver the CLI wraps, and Zotero has
+        supported parentless notes since 5.0.97.
+        """
+        worker = Path(__file__).with_name("note_worker.py")
+        envelope = self._run_json(
+            [self.tool_python, str(worker)],
+            input_text=json.dumps({'operation': 'create_standalone_note',
+                                   'title': title, 'text': body,
+                                   'tags': list(tags or [])}, ensure_ascii=False))
+        # _run_json returns the envelope's `data`, already unwrapped.
+        if not isinstance(envelope, dict) or not envelope.get('note_key'):
+            raise IntegrationError("Zotero 未返回笔记 key。", "note_write_failed")
+        return str(envelope['note_key'])
+
+    def notes_of(self, item_key: str = None, limit: int = 100) -> list:
+        """Notes, either under one item or across the library.
+
+        Used to find a note this tool wrote earlier, so attaching again
+        updates it rather than adding a second copy.
+        """
+        args = ["notes", "list", "--limit", str(int(limit))]
+        if item_key:
+            args.extend(["--item-key", item_key])
+        data = self._cli(*args)
+        if isinstance(data, dict):
+            return list(data.get('notes') or [])
+        return []
 
     def _check_library(self, record):
         scope = record.get("library")

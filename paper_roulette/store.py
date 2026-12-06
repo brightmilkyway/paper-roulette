@@ -39,7 +39,9 @@ class Store:
             db.execute("UPDATE jobs SET status='interrupted',error='应用已重启，请重新运行任务。' WHERE status IN ('queued','running')")
             # Older databases have no snapshot column. Adding one is safe:
             # the old rows keep working, they just have no snapshot.
-            for table, column, definition in (('reports', 'snapshot', 'TEXT'), ('reports', 'corpus_id', 'TEXT')):
+            for table, column, definition in (('reports', 'snapshot', 'TEXT'),
+                                              ('reports', 'corpus_id', 'TEXT'),
+                                              ('reports', 'zotero_notes', 'TEXT')):
                 columns = {row['name'] for row in db.execute('PRAGMA table_info(%s)' % table)}
                 if column not in columns:
                     db.execute('ALTER TABLE %s ADD COLUMN %s %s' % (table, column, definition))
@@ -106,6 +108,48 @@ class Store:
                         str(corpus_id or '')))
         return report_id
 
+    def report_notes(self, report_id):
+        """Which Zotero notes this report was written to, if any.
+
+        A dict: `child` for a single-paper note, `standalone` for a
+        multi-paper one, and `pointers` mapping a paper key to its note.
+        Empty when the report has never been attached.
+        """
+        with self.db() as db:
+            row = db.execute('SELECT zotero_notes FROM reports WHERE id=?',
+                             (report_id,)).fetchone()
+        if not row or not row['zotero_notes']:
+            return {}
+        try:
+            stored = json.loads(row['zotero_notes'])
+        except (ValueError, TypeError):
+            return {}
+        return stored if isinstance(stored, dict) else {}
+
+    def save_report_notes(self, report_id, notes):
+        """Record the notes a report lives in, replacing what was there."""
+        with self.db() as db:
+            db.execute('UPDATE reports SET zotero_notes=? WHERE id=?',
+                       (json.dumps(notes or {}, ensure_ascii=False), report_id))
+        return notes or {}
+
+    def report_by_marker(self):
+        """Reports that have been attached, as {report_id: notes}.
+
+        The tool only needs its own records here; finding a note whose key
+        was lost is done by searching Zotero for the marker.
+        """
+        with self.db() as db:
+            rows = db.execute('SELECT id, zotero_notes FROM reports '
+                              'WHERE zotero_notes IS NOT NULL AND zotero_notes != ""').fetchall()
+        out = {}
+        for row in rows:
+            try:
+                out[row['id']] = json.loads(row['zotero_notes'])
+            except (ValueError, TypeError):
+                continue
+        return out
+
     def reports(self, report_id=None):
         with self.db() as db:
             if report_id:
@@ -119,8 +163,12 @@ class Store:
                     data['snapshot'] = json.loads(row['snapshot']) if row['snapshot'] else {}
                 except (ValueError, IndexError):
                     data['snapshot'] = {}
+                try:
+                    data['zotero_notes'] = json.loads(row['zotero_notes']) if row['zotero_notes'] else {}
+                except (ValueError, IndexError):
+                    data['zotero_notes'] = {}
                 return data
-            rows = db.execute('SELECT id,kind,paper_keys,created,snapshot,corpus_id '
+            rows = db.execute('SELECT id,kind,paper_keys,created,snapshot,corpus_id,zotero_notes '
                               'FROM reports ORDER BY created DESC LIMIT 200').fetchall()
         out = []
         for row in rows:
@@ -130,6 +178,10 @@ class Store:
                 data['snapshot'] = json.loads(row['snapshot']) if row['snapshot'] else {}
             except (ValueError, IndexError):
                 data['snapshot'] = {}
+            try:
+                data['zotero_notes'] = json.loads(row['zotero_notes']) if row['zotero_notes'] else {}
+            except (ValueError, IndexError):
+                data['zotero_notes'] = {}
             out.append(data)
         return out
 

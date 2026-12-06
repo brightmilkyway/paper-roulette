@@ -19,6 +19,7 @@ from .store import Store
 from . import journals
 from . import item_types
 from . import words as words_module
+from . import attach
 from . import figures
 from .corpus import SourceRef
 from .snapshot import build_snapshot, snapshot_from_keys, compare_to_library, describe as describe_snapshot
@@ -639,6 +640,112 @@ def create_app(gateway=None, analyzer=None, store=None):
                 papers_by_key = {}
             detail['library_state'] = compare_to_library(snapshot, papers_by_key)
         return detail
+
+    def report_papers(row):
+        """The papers a report covers, with the titles the notes need."""
+        titles = {}
+        try:
+            titles = {p['key']: p for p in g.items()}
+        except Exception:
+            titles = {}
+        out = []
+        for key in row.get('paper_keys') or []:
+            paper = titles.get(key) or {}
+            out.append({'key': key, 'title': paper.get('title') or '',
+                        'present': bool(paper)})
+        return out
+
+    @app.get('/api/reports/{report_id}/attach')
+    def attach_preview(report_id: str, pointers: bool = True):
+        """What attaching this report would write, before anything is."""
+        row = s.reports(report_id)
+        if row is None:
+            raise HTTPException(404, '找不到这份报告。')
+        papers = report_papers(row)
+        return attach.plan(row, papers, pointers=bool(pointers),
+                           stored=row.get('zotero_notes') or {})
+
+    @app.post('/api/reports/{report_id}/attach')
+    def attach_report(report_id: str, body: dict = Body(default={})):
+        """Write the report into Zotero, beside the papers it is about.
+
+        One paper becomes a child note under it; several become a
+        standalone note plus a short pointer on each. Attaching again
+        updates what is there rather than adding a second copy.
+        """
+        row = s.reports(report_id)
+        if row is None:
+            raise HTTPException(404, '找不到这份报告。')
+        pointers = bool(body.get('pointers', True))
+        papers = report_papers(row)
+        useful = [paper for paper in papers if paper['present']]
+        if not useful:
+            raise HTTPException(409, '这份报告涉及的文献都已不在库里，没有可以挂载的条目。')
+
+        stored = dict(row.get('zotero_notes') or {})
+        written = {'child': stored.get('child', ''),
+                   'standalone': stored.get('standalone', ''),
+                   'pointers': dict(stored.get('pointers') or {})}
+        done, failures = [], []
+        try:
+            if len(useful) > 1:
+                note_title = attach.note_title(row.get('result') or {}, papers)
+                key = written['standalone']
+                if key:
+                    g.update_note(key, attach.note_body(row, papers))
+                    action = 'updated'
+                else:
+                    key = g.create_standalone_note(
+                        note_title, attach.note_body(row, papers), tags=[attach.TAG])
+                    action = 'created'
+                written['standalone'] = key
+                done.append({'kind': 'standalone', 'note_key': key, 'action': action})
+                if pointers:
+                    for paper in useful:
+                        pointer_key = written['pointers'].get(paper['key'], '')
+                        body_text = attach.pointer_body(row, [paper], key)
+                        try:
+                            if pointer_key:
+                                g.update_note(pointer_key, body_text)
+                                pointer_action = 'updated'
+                            else:
+                                pointer_key = g.create_child_note(
+                                    paper['key'], '参与《%s》' % note_title,
+                                    body_text, tags=[attach.TAG])
+                                pointer_action = 'created'
+                        except IntegrationError as exc:
+                            failures.append({'item_key': paper['key'],
+                                             'error': str(exc)[:200]})
+                            continue
+                        written['pointers'][paper['key']] = pointer_key
+                        done.append({'kind': 'pointer', 'item_key': paper['key'],
+                                     'note_key': pointer_key, 'action': pointer_action})
+            else:
+                paper = useful[0]
+                key = written['child']
+                if key:
+                    g.update_note(key, attach.note_body(row, papers))
+                    action = 'updated'
+                else:
+                    key = g.create_child_note(
+                        paper['key'], attach.note_title(row.get('result') or {}, papers),
+                        attach.note_body(row, papers), tags=[attach.TAG])
+                    action = 'created'
+                written['child'] = key
+                done.append({'kind': 'child', 'item_key': paper['key'],
+                             'note_key': key, 'action': action})
+        except IntegrationError as exc:
+            # A closed Zotero is the common case, and it has to read like
+            # advice rather than like a stack trace.
+            message = '写入 Zotero 失败：%s' % str(exc)[:300]
+            if 'unavailable' in str(getattr(exc, 'code', '')) or '10061' in str(exc):
+                message = '写入 Zotero 失败：请先打开 Zotero 桌面端。读库不需要它，写库需要。'
+            raise HTTPException(503, message)
+
+        s.save_report_notes(report_id, written)
+        return {'ok': True, 'written': written, 'steps': done,
+                'failures': failures,
+                'note': '已写入 Zotero；在库中按标签「%s」可以找到它们。' % attach.TAG}
 
     @app.post('/api/topics')
     def save_topic(body: Topic):
