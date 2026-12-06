@@ -6,7 +6,7 @@ import pytest
 
 from paper_roulette.analysis import (
     AnalysisError, Analyzer, BATCH_HEADINGS, MAX_INPUT_CHARS, MAX_RESPONSE_BYTES,
-    PAPER_HEADINGS, _endpoint,
+    PAPER_HEADINGS, CHECK_SECTION, _endpoint,
 )
 
 
@@ -33,6 +33,38 @@ def claim(text='The authors report a finding.', kind='source', refs=None):
 
 def report(headings=PAPER_HEADINGS, claims=None):
     return {'sections': [{'heading': h, 'claims': [claim()] if claims is None else claims} for h in headings]}
+
+
+#: The step names the mock structure reports, and the headings the mock
+#: final answer uses. They have to agree: the final call is asked for these
+#: headings by name, and a mismatch would silently fall back to the
+#: "not enough material" claim in every section.
+MOCK_STEPS = (('提出研究问题', 'AIM'), ('报告发现', 'OWN'), ('与既有工作对照', 'CONTRAST'))
+
+
+def structure(steps=None):
+    """A structure answer. The pages must be ones the evidence contains."""
+    if steps is None:
+        steps = [{'name': name, 'pages': [1], 'role': role, 'does': '这一步做了什么。'}
+                 for name, role in MOCK_STEPS]
+    return {'is_structured': True, 'steps': steps}
+
+
+def stage_handler(payload):
+    """Answer the stage this request belongs to.
+
+    The stage is read from the task text rather than from a call counter,
+    because a retry makes the counter lie about which stage is running.
+    """
+    messages = json.dumps(payload.get('messages'), ensure_ascii=False)
+    # Each marker is a phrase only that stage uses. Matching on 还原 alone
+    # would catch the final task too, which says the structure has already
+    # been reconstructed.
+    if '摘取最多' in messages:
+        return response({'claims': [claim()]})
+    if '你要还原' in messages:
+        return response(structure())
+    return response(report(headings=tuple(name for name, _ in MOCK_STEPS) + (CHECK_SECTION,)))
 
 
 def response(data, *, finish='stop', usage=None):
@@ -85,24 +117,27 @@ def test_environment_overrides_and_requests(settings):
         assert request.headers['Authorization'] == 'Bearer override-secret'
         assert payload['model'] == 'test-model'
         assert payload['response_format'] == {'type': 'json_object'}
-        assert payload['max_tokens'] == (6000 if len(calls) == 1 else 16000)
+        assert payload['max_tokens'] == {1: 6000, 2: 3000}.get(len(calls), 16000)
         assert sum(len(m['content']) for m in payload['messages']) <= MAX_INPUT_CHARS
-        return response({'claims': [claim()]} if len(calls) == 1 else report())
+        return stage_handler(payload)
 
     ai = analyzer(handler, {'PAPER_ROULETTE_AI_BASE_URL': 'https://override.invalid/v1/',
                             'PAPER_ROULETTE_AI_MODEL': 'test-model', 'PAPER_ROULETTE_AI_API_KEY': 'override-secret'})
     result = ai.analyze(paper(), evidence(), 'What changes?', related=[{'key': 'B', 'title': 'Related',
                                                                  'abstract': 'Secret related fulltext view'}])
-    assert len(calls) == 2
-    assert [s['heading'] for s in result['sections']] == list(PAPER_HEADINGS)
+    assert len(calls) == 3
+    # The headings now come from the paper's own reconstructed structure.
+    assert [s['heading'] for s in result['sections']] == [
+        '提出研究问题', '报告发现', '与既有工作对照', CHECK_SECTION]
+    assert [step['role'] for step in result['structure']] == ['AIM', 'OWN', 'CONTRAST']
     assert all(s['claims'][0]['kind'] == 'source' for s in result['sections'])
     ref = result['sections'][0]['claims'][0]['evidence'][0]
     assert ref['page'] == 1 and ref['verified'] is True
     assert 'label' not in ref
     assert 'Secret related fulltext view' not in json.dumps(calls)
-    assert result['usage']['prompt_tokens'] == 20
-    assert result['usage']['prompt_tokens_details']['cached_tokens'] == 4
-    assert len(result['audit']['requests']) == 2
+    assert result['usage']['prompt_tokens'] == 30
+    assert result['usage']['prompt_tokens_details']['cached_tokens'] == 6
+    assert len(result['audit']['requests']) == 3
     assert 'override-secret' not in json.dumps(result)
     assert any('物理页' in w for w in result['warnings'])
 
@@ -211,22 +246,25 @@ def test_thinking_field_is_dropped_when_the_gateway_rejects_it(settings):
         calls.append(payload)
         if 'thinking' in payload:
             return httpx.Response(400, json={'error': 'unknown field thinking'})
-        # The first stage extracts claims; the second summarises them.
-        if any('摘取' in str(m.get('content', '')) for m in payload.get('messages', [])):
+        task_text = str([m.get('content') for m in payload.get('messages', [])])
+        if '摘取最多' in task_text:
             return response({'claims': [{'text': 'a claim', 'kind': 'source', 'evidence': []}]})
-        return response({'sections': [{'heading': h, 'claims': [{'text': 'a claim', 'kind': 'source',
-                                                                  'evidence': []}]}
-                                     for h in PAPER_HEADINGS]})
+        if '你要还原' in task_text:
+            return response(structure())
+        return response(report(headings=tuple(name for name, _ in MOCK_STEPS) + (CHECK_SECTION,)))
 
     result = analyzer(handler).analyze(paper(), evidence())
-    # Every stage retries once to drop the field; what matters is that the
-    # field is only ever present on the first attempt of each stage.
-    assert len(calls) >= 2
-    for index, payload in enumerate(calls):
-        if index % 2 == 0:
-            assert 'thinking' in payload, 'the first attempt should carry the field'
-        else:
-            assert 'thinking' not in payload, 'the retry should have dropped it'
+    # A stage that asks for reasoning off carries the field on its first
+    # attempt and drops it on the retry. A stage that wants reasoning — the
+    # structure pass — never carries it at all.
+    assert len(calls) >= 4
+    dropped = [i for i, payload in enumerate(calls) if 'thinking' in payload]
+    assert dropped, 'at least one stage should have asked for reasoning off'
+    for index in dropped:
+        assert calls[index + 1].get('thinking') is None, 'the retry should have dropped it'
+    for payload in calls:
+        if '你要还原' in str(payload.get('messages')):
+            assert 'thinking' not in payload, 'the structure pass wants reasoning kept'
     assert result['sections']
 
 
@@ -237,10 +275,10 @@ def test_transient_status_retries_once_then_succeeds(settings, monkeypatch):
         calls.append(request)
         if len(calls) == 1:
             return httpx.Response(503)
-        return response({'claims': [claim()]} if len(calls) == 2 else report())
+        return stage_handler(json.loads(request.content))
 
     result = analyzer(handler).analyze(paper(), evidence())
-    assert len(calls) == 3
+    assert len(calls) == 4
     assert result['audit']['requests'][0]['http_status'] == 503
 
 
@@ -572,7 +610,7 @@ def test_default_client_ignores_malformed_inherited_proxy(settings, monkeypatch)
 
     def handler(request):
         calls.append(request)
-        return response({'claims': [claim()]} if len(calls) == 1 else report())
+        return stage_handler(json.loads(request.content))
 
     def factory(**kwargs):
         options.append(kwargs)
@@ -581,7 +619,7 @@ def test_default_client_ignores_malformed_inherited_proxy(settings, monkeypatch)
     monkeypatch.setattr('paper_roulette.analysis.httpx.Client', factory)
     result = Analyzer(environ={}).analyze(paper(), evidence())
     assert result['kind'] == 'paper'
-    assert len(calls) == 2
+    assert len(calls) == 3
     assert all(o['trust_env'] is False and o['proxy'] is None for o in options)
 
 

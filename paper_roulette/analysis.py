@@ -30,6 +30,54 @@ MAX_QUOTE_CHARS = 500
 PAPER_HEADINGS = (
     '核心问题', '理论概念', '方法操作化', '隐含假设', '局限', '跨学科迁移', '库内潜在联系',
 )
+
+#: What the reader must be told about a paper regardless of its own shape.
+#: These were the output headings once, which made every report look the
+#: same. They are now the checklist a closed section has to answer.
+REQUIRED_SECTIONS = ('核心问题', '方法操作化', '隐含假设', '局限')
+
+#: The trailing section that carries whatever the paper's own structure did
+#: not account for.
+CHECK_SECTION = '结构之外的必要核对'
+
+#: A paper's argument is reconstructed in this many moves. Fewer than three
+#: is not a structure, more than eight is a table of contents.
+STRUCTURE_MIN_STEPS = 3
+STRUCTURE_MAX_STEPS = 8
+
+#: The rhetorical roles of Argumentative Zoning (Teufel 1999; Teufel &
+#: Moens 2002), with the gloss each one carries. A step's own name is
+#: specific to its paper and cannot be compared with anything; its role
+#: can, because the vocabulary is small, fixed and was validated by
+#: independent coders across disciplines.
+AZ_ROLES = {
+    'BACKGROUND': '公认背景',
+    'OTHER': '他人工作',
+    'OWN': '本文自己的工作',
+    'AIM': '本文的研究目标',
+    'CONTRAST': '与他作对比或指出分歧',
+    'BASIS': '认同或延续他人工作',
+    'TEXTUAL': '说明章节结构',
+}
+
+STRUCTURE_TASK = (
+    '你要还原**这篇论文自己的论证结构**——它分几步推进、每一步在做什么。'
+    '不要套用任何固定框架，也不要写成目录。'
+    '\n\n要求：'
+    '\n1. 返回 3 到 8 步。步骤名用论文自己的做法（例如「提出框架」「三阶段工作流」「用户研究」），'
+    '不要用「引言」「结论」「背景」这类通用词。'
+    '\n1b. **覆盖整篇论文的推进，不要只停在开头。** 从它切入的问题，到它提出的方案或方法、'
+    '它拿出的结果或证据、以及它最后得出或承认的东西，都要有对应的步骤。'
+    '如果材料里某一段确实看不出在做什么，就不给它步骤，但不要把论文的后半段整体略过。'
+    '\n2. 每一步给出它所在的 PDF 页码。页码必须是你拿到的材料里真实出现过的页码。'
+    '\n3. does 用一句话说明这一步做了什么，以及它在整篇论证里承担什么。'
+    '\n4. 只依据给你的材料。看不出来就少给几步，不要凑数。'
+    '\n5. 材料看不出结构时（例如只有摘要），is_structured 返回 false、steps 返回空列表。'
+    '\n6. 每一步再给一个 role，只能取下列之一（这是论证修辞角色的通用分类，不要自造）：\n'
+    + '\n'.join('   %s = %s' % (role, gloss) for role, gloss in AZ_ROLES.items())
+    + '\n\n只返回 JSON：{"is_structured": true, "steps": '
+    '[{"name": "步骤名", "pages": [1, 2], "role": "OWN", "does": "这一步做了什么"}]}'
+)
 BATCH_HEADINGS = ('整体概览', '横向比较', '分歧', '互补')
 # Cross-paper relation labels, from the cross-document structure literature
 # (Radev) and GRADE-CERQual's separation of inconsistency from indirectness.
@@ -285,6 +333,95 @@ def _validated_claims(raw: Any, verify, warnings: list[str], *, batch: bool = Fa
     return result
 
 
+def pages_in_notes(notes) -> set:
+    """Every PDF page the verified extracts actually cite.
+
+    The extracts are section-shaped rather than flat:
+        {'title': ..., 'sections': [{'heading': ..., 'claims': [...]}]}
+    The page anchors live at sections[*].claims[*].evidence[*].page. Reading
+    claims straight off the note returns nothing, and then every step fails
+    to find its page and the whole structure is discarded — which looks
+    exactly like a paper whose argument cannot be reconstructed.
+    """
+    pages = set()
+    for note in notes or []:
+        if not isinstance(note, dict):
+            continue
+        sections = note.get('sections')
+        if not isinstance(sections, list):
+            continue
+        for section in sections:
+            if not isinstance(section, dict):
+                continue
+            for claim in section.get('claims') or []:
+                if not isinstance(claim, dict):
+                    continue
+                for piece in claim.get('evidence') or []:
+                    if not isinstance(piece, dict):
+                        continue
+                    page = piece.get('page')
+                    if isinstance(page, int) and not isinstance(page, bool):
+                        pages.add(page)
+    return pages
+
+
+def _validated_steps(raw, allowed_pages) -> list[dict]:
+    """Keep only steps that name something and point at pages that exist.
+
+    A step with an invented page number is worse than no step: the whole
+    value of the structure is that it can be checked against the PDF.
+    """
+    if not isinstance(raw, list):
+        return []
+    steps = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get('name') or '').strip()[:40]
+        if not name:
+            continue
+        does = str(item.get('does') or '').strip()[:400]
+        pages = []
+        for page in item.get('pages') or []:
+            if isinstance(page, int) and not isinstance(page, bool) and page in allowed_pages:
+                pages.append(page)
+        if not pages:
+            # A step that cannot be located in the evidence is not a step
+            # of this paper's argument as we can see it.
+            continue
+        role = str(item.get('role') or '').strip().upper()
+        if role not in AZ_ROLES:
+            role = ''
+        steps.append({'order': len(steps) + 1, 'name': name, 'pages': sorted(set(pages)),
+                      'role': role, 'does': does})
+    if len(steps) < STRUCTURE_MIN_STEPS:
+        return []
+    return steps[:STRUCTURE_MAX_STEPS]
+
+
+def _match_heading(requested: str, given: str) -> bool:
+    """Whether a returned heading answers a requested one.
+
+    The structure names come from a previous model call, so the second
+    call may tighten or loosen them slightly. Matching exactly would drop
+    the paper's own steps over a word; matching loosely keeps them.
+    """
+    left = ' '.join(str(requested or '').split()).strip().lower()
+    right = ' '.join(str(given or '').split()).strip().lower()
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    # A space inside a Chinese heading carries nothing, so the comparison
+    # is made again with every space removed.
+    tight_left, tight_right = left.replace(' ', ''), right.replace(' ', '')
+    if tight_left and tight_left == tight_right:
+        return True
+    if tight_left in tight_right or tight_right in tight_left:
+        return len(tight_left) >= 4 and len(tight_right) >= 4
+    return False
+
+
 def _sections(raw: dict, verify, warnings: list[str], headings: tuple[str, ...],
               *, batch: bool | None = None) -> list[dict]:
     """Validate model sections against a heading list.
@@ -303,8 +440,9 @@ def _sections(raw: dict, verify, warnings: list[str], headings: tuple[str, ...],
             raise AnalysisError('模型 section 结构无效。')
         heading = section['heading'].strip()
         claims = _validated_claims(section.get('claims'), verify, warnings, batch=batch)
-        if heading in headings:
-            by_heading.setdefault(heading, []).extend(claims)
+        target = next((want for want in headings if _match_heading(want, heading)), None)
+        if target is not None:
+            by_heading.setdefault(target, []).extend(claims)
         else:
             warnings.append('已忽略不符合约定维度的模型段落：' + heading[:80])
     result = []
@@ -780,6 +918,62 @@ class Analyzer:
             exc.audit = self._audit(requests)
             raise
 
+    def discover_structure(self, metadata: dict, notes: list, coverage: str,
+                           total_pages, requests: list[dict],
+                           warnings: list | None = None) -> list[dict]:
+        """Reconstruct the paper's own argument, in its own words.
+
+        The point is that the analysis that follows has the paper's shape
+        rather than the tool's. Each step is anchored to PDF pages that the
+        evidence actually contains, so a step that invents a page is
+        dropped instead of being passed on.
+
+        Returns an empty list when the material cannot show a structure —
+        an abstract alone has no argument to reconstruct.
+        """
+        if coverage == 'metadata' or not notes:
+            return []
+        data = {'paper': metadata, 'coverage': coverage,
+                'total_pages': total_pages if isinstance(total_pages, int) else None,
+                'verified_extracts_and_inferences': []}
+
+        def fits(candidate):
+            probe = dict(data, verified_extracts_and_inferences=candidate)
+            return len(_json(probe)) + len(STRUCTURE_TASK) + len(_SYSTEM) <= MAX_INPUT_CHARS - 200
+
+        # The extracts arrive unbounded and can run far past the request
+        # ceiling, so the pass spends a budget of its own. Every extract
+        # carries the page anchors, so a trimmed list still supports the
+        # structure; it just sees fewer of the middle moves.
+        picked = list(notes)
+        while picked and not fits(picked):
+            picked = picked[:max(1, len(picked) - 2)]
+        if not picked:
+            if warnings is not None:
+                warnings.append('题录过长，结构还原没有可用的证据预算。')
+            return []
+        if len(picked) != len(notes) and warnings is not None:
+            warnings.append('结构还原只用了 %d/%d 段摘录（请求预算所限）。'
+                            % (len(picked), len(notes)))
+        data['verified_extracts_and_inferences'] = picked
+        try:
+            raw = self._call('paper:structure', data, STRUCTURE_TASK, requests,
+                             max_tokens=3000, reasoning='on')
+        except AnalysisError as exc:
+            # A structure that could not be worked out and a paper that has
+            # none look identical downstream, so say which happened.
+            if warnings is not None:
+                warnings.append('未能还原论文结构（%s），本次改按固定维度分析。'
+                                % str(exc)[:120])
+            return []
+        if raw.get('is_structured') is False:
+            return []
+        allowed_pages = pages_in_notes(notes)
+        if not allowed_pages and warnings is not None:
+            warnings.append('结构还原没有拿到任何页码锚点，本次改按固定维度分析。')
+        steps = _validated_steps(raw.get('steps'), allowed_pages)
+        return steps
+
     def analyze(self, paper: dict, evidence: dict, question: str = '', related: list | None = None) -> dict:
         requests: list[dict] = []
         try:
@@ -903,11 +1097,42 @@ class Analyzer:
 
         for index, chunk in enumerate(chunks):
             notes.extend(extract_with_split(chunk, str(index + 1)))
-        task = ('按且仅按以下七个 heading 返回 {"sections":[{"heading":"...","claims":[...]}]}：'
-                + '、'.join(PAPER_HEADINGS) + '。每维1至3条。原文分段摘录属于AI中间产物，只有其中的已验证短引文是原文。'
-                '无证据的作者观点必须 uncertain；隐含假设、跨学科迁移、库内潜在联系通常为 inference。'
-                'related_metadata 只有题录，联系只能是待核研究假设，不能编造相关论文的全文观点。'
-                '若仅元数据不得生成source。若无摘要/全文，明确说明无法判断研究内容。')
+
+        # The paper's own argument, reconstructed from the page-anchored
+        # extracts. Empty when the material cannot show one.
+        structure = self.discover_structure(metadata, notes, coverage,
+                                            evidence.get('total_pages'), requests,
+                                            warnings)
+        if structure:
+            headings = tuple(step['name'] for step in structure) + (CHECK_SECTION,)
+            outline = '\n'.join(
+                '%d. %s（第 %s 页，修辞角色 %s）：%s'
+                % (step['order'], step['name'],
+                   '、'.join(str(page) for page in step['pages']),
+                   step['role'] or '未定', step['does'])
+                for step in structure)
+            task = ('这篇论文自己的论证结构已经还原如下：\n' + outline
+                    + '\n\n按这个结构返回 {"sections":[{"heading":"...","claims":[...]}]}。'
+                    'heading 依次使用上面每一步的名字（原样照抄），最后再加一节 heading 为「'
+                    + CHECK_SECTION + '」。不要新增、合并、改名或调换顺序。'
+                    '每一步 1 至 3 条。'
+                    '「' + CHECK_SECTION + '」只写论文自身结构没有交代、但读者必须知道的事：'
+                    + '、'.join(REQUIRED_SECTIONS)
+                    + '，以及论文没有处理的跨学科迁移或库内联系。'
+                    '论文若在某一步已经交代过其中一项，就写「论文在第 N 步已有交代」，不要重复，也不要为了凑齐而编造。'
+                    '原文分段摘录属于AI中间产物，只有其中的已验证短引文是原文。'
+                    '无证据的作者观点必须 uncertain；隐含假设、跨学科迁移、库内潜在联系通常为 inference。'
+                    'related_metadata 只有题录，联系只能是待核研究假设，不能编造相关论文的全文观点。'
+                    '若仅元数据不得生成source。若无摘要/全文，明确说明无法判断研究内容。')
+        else:
+            # Without a structure to follow there is nothing to attach the
+            # analysis to, so the previous behaviour stands.
+            headings = PAPER_HEADINGS
+            task = ('按且仅按以下七个 heading 返回 {"sections":[{"heading":"...","claims":[...]}]}：'
+                    + '、'.join(PAPER_HEADINGS) + '。每维1至3条。原文分段摘录属于AI中间产物，只有其中的已验证短引文是原文。'
+                    '无证据的作者观点必须 uncertain；隐含假设、跨学科迁移、库内潜在联系通常为 inference。'
+                    'related_metadata 只有题录，联系只能是待核研究假设，不能编造相关论文的全文观点。'
+                    '若仅元数据不得生成source。若无摘要/全文，明确说明无法判断研究内容。')
         data = {'paper': metadata, 'coverage': coverage, 'question': question,
                 'verified_extracts_and_inferences': [], 'related_metadata_only': related_metadata}
         available = MAX_INPUT_CHARS - len(_SYSTEM) - len(task) - len(_json(data)) - 100
@@ -924,9 +1149,10 @@ class Analyzer:
 
         # Empty metadata-only analyses still make an honest model request, never a fake report.
         raw = self._call('paper:final', data, task, requests)
-        sections = _sections(raw, verify_final, warnings, PAPER_HEADINGS)
+        sections = _sections(raw, verify_final, warnings, headings)
         audit = self._audit(requests)
         result = {'title': str(paper.get('title') or key), 'kind': 'paper', 'sections': sections,
+                  'structure': structure,
                   'coverage': coverage, 'warnings': list(dict.fromkeys(warnings)), 'model': self._settings.model,
                   'provider': self._settings.provider, 'usage': audit['usage'], 'source_keys': [key],
                   'question': question, 'audit': audit, 'fingerprint': evidence.get('fingerprint'),
