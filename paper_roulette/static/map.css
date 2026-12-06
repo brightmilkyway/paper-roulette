@@ -65,6 +65,16 @@ select,input[type=search],input[type=text]{border:1px solid #dce2d2;background:#
 .legend-row .name{font-weight:600;white-space:nowrap;font-size:11.5px;flex:0 0 auto}
 .legend-row .size{color:#8d9981;font-size:10px;white-space:nowrap;flex:0 0 auto}
 .legend-row .sample{color:#7c8974;font-size:10.5px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* A named partition needs more room than one line: the name is what the
+   user reads, the summary explains it, the keywords back it up. */
+.legend-row.named{display:grid;grid-template-columns:10px minmax(0,1fr) auto;gap:3px 9px;align-items:start;padding:7px 0}
+.legend-row.named .swatch{margin-top:3px}
+.legend-row.named .name{white-space:normal;line-height:1.35}
+.legend-row.named .size{grid-column:3;grid-row:1}
+.legend-row.named .sample{grid-column:2/4;grid-row:2;white-space:normal;line-height:1.4;overflow:visible}
+.legend-row.named .keywords{grid-column:2/4;grid-row:3;display:flex;flex-wrap:wrap;gap:4px;margin-top:2px}
+.legend-row.named .keyword{font-size:9.5px;color:#5f6d55;background:#eef2e6;border-radius:3px;padding:1px 5px}
+.legend-row.named .coherence{grid-column:3;grid-row:4;color:#98a389;font-size:9.5px;white-space:nowrap;justify-self:end}
 .filters{display:flex;flex-direction:column;gap:7px;margin-bottom:8px}
 .filter-row{display:flex;gap:7px}
 .filter-row>*{flex:1;min-width:0}

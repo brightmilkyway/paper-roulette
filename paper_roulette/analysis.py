@@ -762,6 +762,24 @@ class Analyzer:
                 client.close()
         raise AnalysisError('AI 调用未完成。')
 
+    def call_json(self, task: str, data: dict, *, stage: str = 'generic',
+                  max_tokens: int = 4000, reasoning: str = 'off') -> dict:
+        """One JSON call, with the same auditing and reasoning control.
+
+        The stages that do the real work call this with their own task
+        wording. It exists so a small, self-contained question — naming a
+        partition, say — gets the same treatment as the long ones: the
+        request is recorded, a truncated answer is refused, and the
+        reasoning is only kept where it buys something.
+        """
+        requests: list[dict] = []
+        try:
+            return self._call(stage, data, task, requests, max_tokens=max_tokens,
+                              reasoning=reasoning)
+        except AnalysisError as exc:
+            exc.audit = self._audit(requests)
+            raise
+
     def analyze(self, paper: dict, evidence: dict, question: str = '', related: list | None = None) -> dict:
         requests: list[dict] = []
         try:

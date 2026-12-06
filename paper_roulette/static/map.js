@@ -333,24 +333,99 @@ function legendColors() {
     return [{ color: lerpColor('#dbe7c2', '#7a4a3a', 0), name: '主题集中', size: '', sample: '内部文本块彼此接近＝论文聚焦单一主题' },
       { color: lerpColor('#dbe7c2', '#7a4a3a', 1), name: '跨主题', size: '', sample: '内部文本块彼此分散＝论文横跨多个主题' }];
   }
-  return state.clusters.map((cluster) => ({
-    color: clusterColor(cluster.id), name: clusterLabel(cluster.id), size: cluster.size,
-    sample: (cluster.sample_titles || []).join(' · '),
-  }));
+  return state.clusters.map((cluster) => {
+    const profile = cluster.profile || {};
+    // The name is what the user reads; the sample titles are what backs it
+    // up. When the model named the partition, the name leads and the
+    // summary sits underneath it.
+    return {
+      color: clusterColor(cluster.id),
+      name: profile.topic_label || clusterLabel(cluster.id),
+      size: cluster.size,
+      sample: profile.summary || (cluster.sample_titles || []).join(' · '),
+      keywords: profile.keywords || [],
+      coherence: typeof profile.coherence === 'number' ? profile.coherence : null,
+      edited: !!profile.edited_by_user,
+      clusterId: cluster.id,
+    };
+  });
 }
 
 function renderLegend() {
   const rows = legendColors();
   $('#cluster-count').textContent = state.colorMode === 'cluster' ? `${state.clusters.length} 个分区` : '着色说明';
-  $('#legend').innerHTML = rows.map((row) => `<div class="legend-row">
+  $('#legend').innerHTML = rows.map((row) => `<div class="legend-row${row.name && row.keywords && row.keywords.length ? ' named' : ''}">
       <span class="swatch" style="background:${row.color}"></span>
-      <span class="name">${esc(row.name)}</span>
+      <span class="name"${row.clusterId !== undefined ? ` data-cluster="${row.clusterId}" title="双击可以改名字"` : ''}>${esc(row.name)}</span>
       ${row.size !== '' ? `<span class="size">${row.size} 篇</span>` : ''}
       <span class="sample">${esc(row.sample)}</span>
+      ${row.keywords && row.keywords.length ? `<span class="keywords">${row.keywords.map((word) => `<span class="keyword">${esc(word)}</span>`).join('')}</span>` : ''}
+      ${row.coherence !== null && row.coherence !== undefined ? `<span class="coherence" title="分区内部一致性，0 到 1">一致性 ${row.coherence.toFixed(2)}</span>` : ''}
     </div>`).join('') || '<p class="muted">没有可显示的分区。</p>';
 }
 
 function drawLegendColors() { /* legend is DOM-based; nothing to paint on the canvas */ }
+
+/* The name is a suggestion the model made; the user is the author. Double
+ * clicking it turns the line into an input. The edit goes to the server,
+ * which stores it under the partition's own key, so a refresh of the map
+ * does not take it back. */
+function editClusterName(span) {
+  const clusterId = Number(span.dataset.cluster);
+  if (!Number.isInteger(clusterId)) return;
+  const original = span.textContent;
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.value = original;
+  input.maxLength = 80;
+  input.className = 'name-edit';
+  span.replaceWith(input);
+  input.focus();
+  input.select();
+
+  let settled = false;
+  const restore = (label) => {
+    const back = document.createElement('span');
+    back.className = 'name';
+    back.dataset.cluster = String(clusterId);
+    back.title = '双击可以改名字';
+    back.textContent = label;
+    input.replaceWith(back);
+  };
+  const commit = async () => {
+    if (settled) return;
+    settled = true;
+    const label = input.value.trim();
+    if (!label || label === original) { restore(original); return; }
+    try {
+      const body = { cluster_id: clusterId, topic_label: label };
+      const answer = await api('/api/map/cluster-name', {
+        method: 'POST',
+        headers: { 'X-Paper-Token': state.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const profile = answer.profile || {};
+      const cluster = state.clusters.find((row) => Number(row.id) === clusterId);
+      if (cluster) cluster.profile = profile;
+      restore(profile.topic_label || label);
+      renderLegend();
+      notice('分区名字已改。');
+    } catch (error) {
+      restore(original);
+      notice('没能保存分区名字：' + (error && error.message ? error.message : error));
+    }
+  };
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') { event.preventDefault(); commit(); }
+    if (event.key === 'Escape') { settled = true; restore(original); }
+  });
+  input.addEventListener('blur', commit);
+}
+
+document.addEventListener('dblclick', (event) => {
+  const span = event.target.closest('.legend-row .name[data-cluster]');
+  if (span) { event.preventDefault(); editClusterName(span); }
+});
 
 function applyFilters() {
   const query = state.query.trim().toLowerCase();

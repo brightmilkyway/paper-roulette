@@ -145,7 +145,12 @@ def merge_map(result, papers):
             continue
         titles = cluster_titles.get(cluster, [])
         size = len(titles) if titles else (raw.get("size") if isinstance(raw.get("size"), int) else 0)
-        clusters.append({"id": cluster, "size": size, "sample_titles": _sample_titles(titles)})
+        row = {"id": cluster, "size": size, "sample_titles": _sample_titles(titles)}
+        # The name of the partition travels with it. Dropping it here is how
+        # the names were computed and then never reached the interface.
+        if raw.get("profile"):
+            row["profile"] = raw["profile"]
+        clusters.append(row)
     known = {row["id"] for row in clusters}
     for cluster, titles in sorted(cluster_titles.items()):
         if cluster not in known:
@@ -155,8 +160,12 @@ def merge_map(result, papers):
     return {"points": points, "stats": stats, "clusters": clusters, "warnings": stats["warnings"]}
 
 
-def register(app, gateway, store, runner=None, cache_ttl=CACHE_TTL):
-    """Mount /map and the map API on an existing FastAPI app."""
+def register(app, gateway, store, runner=None, cache_ttl=CACHE_TTL, analyzer=None):
+    """Mount /map and the map API on an existing FastAPI app.
+
+    `analyzer` is optional. Without it the map still computes and shows the
+    partitions, it just does not name them.
+    """
     from fastapi.responses import FileResponse
 
     from . import map_projection
@@ -186,14 +195,38 @@ def register(app, gateway, store, runner=None, cache_ttl=CACHE_TTL):
             raise HTTPException(503, "语义向量与条目 key 数量不一致，已停止计算。")
         return keys, matrix, spreads, dict(raw.get("stats") or {}), list(raw.get("warnings") or [])
 
-    def build(k, refresh=False, method="umap", cluster_mode="hdbscan", neighbors=30):
-        allowed = sorted({str(p["key"]) for p in gateway.items() if KEY.fullmatch(str(p.get("key") or ""))})
+    def build(k, refresh=False, method="umap", cluster_mode="hdbscan", neighbors=30,
+              *, corpus_id=""):
+        """Project and cluster a body of material.
+
+        The material is the whole library unless a corpus is named. A corpus
+        narrows it, which is the point of assembling material: the map then
+        describes the corpus rather than the library.
+
+        The cache key follows the material, so two different corpora do not
+        share a result and a changed corpus invalidates its own.
+        """
+        if corpus_id:
+            if store is None:
+                raise HTTPException(503, "没有可用的存储，无法取用研究集合。")
+            corpus = store.corpus(corpus_id)
+            if corpus is None:
+                raise HTTPException(404, "研究集合不存在。")
+            wanted = {str(member.get("zotero_key") or "")
+                      for member in corpus.get("members") or []}
+            wanted.discard("")
+            allowed = sorted(key for key in wanted if KEY.fullmatch(key))
+            if not allowed:
+                raise HTTPException(404, "研究集合里没有可用于投影的条目。")
+        else:
+            allowed = sorted({str(p["key"]) for p in gateway.items()
+                              if KEY.fullmatch(str(p.get("key") or ""))})
         if not allowed:
             raise HTTPException(503, "文库中没有可用于投影的条目。")
         scope = library_scope()
         signature = hashlib.sha256("|".join(allowed).encode()).hexdigest()
         cache_key = (scope["type"], scope["id"], len(allowed), signature,
-                     int(k), str(method), str(cluster_mode), int(neighbors))
+                     int(k), str(method), str(cluster_mode), int(neighbors), corpus_id)
         with lock:
             if not refresh and cache["key"] == cache_key and time.monotonic() - cache["at"] < cache_ttl:
                 return cache["value"]
@@ -228,6 +261,20 @@ def register(app, gateway, store, runner=None, cache_ttl=CACHE_TTL):
         cluster_sizes: dict[int, int] = {}
         for label in labels:
             cluster_sizes[int(label)] = cluster_sizes.get(int(label), 0) + 1
+        # The names of the partitions, if a model is available. They are
+        # derived from the members and cached, so a refresh of the map does
+        # not ask again.
+        profile_failures = []
+        try:
+            profiles, profile_failures = cluster_profiles(
+                matrix, spreads, keys, labels, corpus_id or signature,
+                int(k), str(method), str(cluster_mode))
+        except Exception as exc:
+            # The map is still usable without the names, so this is not
+            # fatal — but it must not be silent. A partition that comes back
+            # unnamed with no reason given is a defect nobody can see.
+            profiles = {}
+            profile_failures = ['%s: %s' % (type(exc).__name__, str(exc)[:200])]
         explained = outcome["explained"]
         stats = dict(read_stats)
         stats.update(
@@ -242,12 +289,95 @@ def register(app, gateway, store, runner=None, cache_ttl=CACHE_TTL):
             dimensions=int(read_stats.get("dimensions") or matrix.shape[1]),
             warnings=read_warnings + list(outcome["warnings"]),
         )
+        if profile_failures:
+            stats['warnings'] = (list(stats['warnings'])
+                                 + ['分区命名失败：' + reason for reason in profile_failures])
+        if profiles or profile_failures:
+            named = sum(1 for profile in profiles.values() if profile)
+            stats['cluster_profiles'] = {'named': named, 'total': len(cluster_sizes),
+                                         'failed': len(profile_failures)}
         result = {"points": points, "stats": stats,
-                  "clusters": [{"id": cluster, "size": size} for cluster, size in sorted(cluster_sizes.items())]}
+                  "clusters": [{"id": cluster, "size": size,
+                                "profile": profiles.get(cluster)}
+                               for cluster, size in sorted(cluster_sizes.items())]}
         merged = merge_map(result, gateway.items())
         with lock:
             cache.update(key=cache_key, value=merged, at=time.monotonic())
         return merged
+
+    def cluster_profiles(matrix, spreads, keys, cluster_ids, corpus_fingerprint, k, method,
+                        cluster_mode):
+        """Name each partition, if a model is available.
+
+        The names are cached by the partition's identity, so they survive a
+        refresh of the map and are recomputed only when the partition's
+        members change.
+        """
+        if analyzer is None:
+            return {}, []
+        from . import cluster_profile
+
+        papers_by_key = {}
+        try:
+            papers_by_key = {p['key']: p for p in gateway.items()}
+        except Exception:
+            papers_by_key = {}
+
+        task, shape = cluster_profile.prompts()
+        buckets = {}
+        for index, label in enumerate(cluster_ids):
+            buckets.setdefault(int(label), []).append(index)
+
+        profiles, failures = {}, []
+        for cluster_id, rows in buckets.items():
+            member_keys = [keys[index] for index in rows]
+            cache_id = cluster_profile.profile_cache_key(
+                corpus_fingerprint, k, method, cluster_mode, cluster_id,
+                member_keys, cluster_profile.PROMPT_VERSION,
+                (analyzer.status() or {}).get('model', ''))
+            stored = store.cached(cache_id) if store is not None else None
+            if stored:
+                profiles[cluster_id] = dict(stored, cache_key=cache_id)
+                continue
+            representatives = cluster_profile.representative_papers(
+                matrix, keys, cluster_ids, cluster_id)
+            papers = []
+            for key in representatives:
+                paper = papers_by_key.get(key)
+                if paper:
+                    papers.append(paper)
+            if not papers:
+                failures.append('分区 %d：代表论文 %s 在文库中没有对应的题录。'
+                                % (cluster_id + 1, '、'.join(representatives[:3]) or '（空）'))
+                continue
+            try:
+                spread = max(float(spreads[index]) for index in rows) if rows else None
+            except (TypeError, ValueError, IndexError):
+                spread = None
+            data = cluster_profile.build_profile_input(cluster_id, len(rows), papers, spread)
+            if os.environ.get('PAPER_ROULETTE_DEBUG_CLUSTERS'):
+                print('[cluster-debug] 分区 %d，%d 篇，%d 篇代表论文，数据 %d 字符'
+                      % (cluster_id, len(rows), len(papers), len(json.dumps(data, ensure_ascii=False))), flush=True)
+            try:
+                answer = analyzer.call_json(task + '\n' + shape, data)
+            except Exception as exc:
+                # A partition that cannot be named is shown without a name
+                # rather than failing the whole map. The reason is kept so
+                # the diagnostics can say what happened.
+                failures.append('分区 %d：%s: %s'
+                                % (cluster_id + 1, type(exc).__name__, str(exc)[:160]))
+                continue
+            profile = cluster_profile.normalise(answer, cluster_id, len(rows))
+            profile['representative_papers'] = [
+                {'key': key, 'title': str(papers_by_key.get(key, {}).get('title') or '')[:300]}
+                for key in representatives]
+            # The key it lives under travels with it, so a later edit writes
+            # to the same place instead of guessing at the map's settings.
+            profile['cache_key'] = cache_id
+            profiles[cluster_id] = profile
+            if store is not None:
+                store.cache(cache_id, profile)
+        return profiles, failures
 
     def parse_k(k):
         if isinstance(k, bool) or not isinstance(k, int):
@@ -277,16 +407,59 @@ def register(app, gateway, store, runner=None, cache_ttl=CACHE_TTL):
     def map_page():
         return FileResponse(Path(__file__).parent / "static" / "map.html")
 
+    @app.post("/api/map/cluster-name")
+    def rename_cluster(body: dict = Body(default={})):
+        """Keep the user's wording for a partition.
+
+        The model produced a suggestion; the user is the author. An edit is
+        stored under the partition's own key, which is derived from its
+        members, so it survives a refresh and is not overwritten by the
+        next computation of the map. See docs/ADR-012.md §5.
+        """
+        from . import cluster_profile
+
+        corpus_id = str(body.get("corpus_id") or "")
+        try:
+            cluster_id = int(body.get("cluster_id"))
+        except (TypeError, ValueError):
+            raise HTTPException(422, "需要指明分区编号。") from None
+        label = str(body.get("topic_label") or "").strip()
+        if not label:
+            raise HTTPException(422, "名字不能是空的。")
+        if len(label) > 80:
+            raise HTTPException(422, "名字最多 80 个字符。")
+
+        if store is None:
+            raise HTTPException(503, "没有可用的存储，无法保存名字。")
+        with lock:
+            value = cache.get("value")
+        if not value:
+            raise HTTPException(409, "地图还没有计算过，请先打开或刷新一次。")
+        cluster = next((row for row in value.get("clusters") or []
+                        if int(row.get("id", -1)) == cluster_id), None)
+        if cluster is None:
+            raise HTTPException(404, "找不到这个分区。")
+        profile = cluster.get("profile") or {}
+        cache_id = str(profile.get("cache_key") or "")
+        if not cache_id:
+            raise HTTPException(409, "这个分区还没有生成过名字，请先刷新一次地图。")
+        edited = cluster_profile.merge_user_edit(profile, body)
+        edited['cache_key'] = cache_id
+        store.cache(cache_id, edited)
+        cluster["profile"] = edited
+        return {"ok": True, "cluster_id": cluster_id, "profile": edited}
+
     @app.get("/api/map")
     def map_data(k: int = Query(default=DEFAULT_K, ge=2, le=MAX_K), refresh: bool = False,
                  method: str = Query(default="umap"), cluster_mode: str = Query(default="kmeans"),
-                 neighbors: int = Query(default=30, ge=2, le=200)):
+                 neighbors: int = Query(default=30, ge=2, le=200), corpus_id: str = ""):
         payload = build(parse_k(k), refresh, parse_method(method), parse_cluster_mode(cluster_mode),
-                        parse_neighbors(neighbors))
+                        parse_neighbors(neighbors), corpus_id=corpus_id)
         return dict(payload, settings={"seed": SEED, "default_k": DEFAULT_K, "max_k": MAX_K,
                                        "cache_ttl": cache_ttl, "library": library_scope(),
                                        "methods": list(map_projection.METHODS),
-                                       "cluster_modes": list(map_projection.CLUSTER_MODES)})
+                                       "cluster_modes": list(map_projection.CLUSTER_MODES),
+                                       "corpus_id": corpus_id})
 
     @app.post("/api/map/recluster")
     def recluster(body: dict = Body(default={})):
@@ -294,11 +467,13 @@ def register(app, gateway, store, runner=None, cache_ttl=CACHE_TTL):
         method = parse_method(str(body.get("method", "umap")))
         cluster_mode = parse_cluster_mode(str(body.get("cluster_mode", "kmeans")))
         neighbors = parse_neighbors(int(body.get("neighbors", 30)))
-        payload = build(k, True, method, cluster_mode, neighbors)
+        corpus_id = str(body.get("corpus_id") or "")
+        payload = build(k, True, method, cluster_mode, neighbors, corpus_id=corpus_id)
         return dict(payload, settings={"seed": SEED, "default_k": DEFAULT_K, "max_k": MAX_K,
                                        "cache_ttl": cache_ttl, "library": library_scope(),
                                        "methods": list(map_projection.METHODS),
-                                       "cluster_modes": list(map_projection.CLUSTER_MODES)})
+                                       "cluster_modes": list(map_projection.CLUSTER_MODES),
+                                       "corpus_id": corpus_id})
 
     def current_clusters(gateway, compute=False):
         """The partitions of the current computation, as {cluster_id: [keys]}.

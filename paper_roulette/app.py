@@ -1276,7 +1276,9 @@ def create_app(gateway=None, analyzer=None, store=None):
             from .demo import demo_map_runner
             map_routes.register(app, g, s, runner=demo_map_runner)
         else:
-            map_routes.register(app, g, s)
+            # The analyzer names the partitions. Without it the map still
+            # computes and shows them, it just does not say what they are.
+            map_routes.register(app, g, s, analyzer=a)
     except Exception as exc:  # a broken map module must not take the app down
         app.state.map_error = str(exc)[:400]
 
