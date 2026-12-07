@@ -38,6 +38,25 @@ class ResolvedSource:
         self.label = label
 
 
+def expand_collection_keys(keys, collections) -> set:
+    """A collection and everything under it.
+
+    Zotero collections nest, and "the papers in this collection" means the
+    whole subtree — that is what the draw mode does, and what the interface
+    says. One definition, so the two cannot drift apart again.
+    """
+    scope = {str(key).strip() for key in keys if str(key).strip()}
+    if not scope:
+        return scope
+    parents = {str(c.get('key') or ''): str(c.get('parentCollection') or '')
+               for c in (collections or [])}
+    while True:
+        expanded = scope | {key for key, parent in parents.items() if parent in scope}
+        if expanded == scope:
+            return scope
+        scope = expanded
+
+
 def _member(paper, provenance) -> CorpusMember:
     """One paper as a corpus member, with what is known about its materials.
 
@@ -139,6 +158,16 @@ class SourceRegistry:
                 wanted.add(key)
         if not wanted:
             raise SourceError('没有指定合集。', 'empty_source')
+        # The whole subtree, not just the named collection: the draw mode
+        # and the interface both say "含其子合集".
+        expanded = True
+        try:
+            wanted = expand_collection_keys(wanted, self.gateway.collections())
+        except Exception:
+            # Without the tree, matching the named keys is still better than
+            # refusing — but the answer is narrower, and it has to say so
+            # rather than look like the whole subtree.
+            expanded = False
         provenance = {'source_type': 'zotero_collection', 'source_id': source.source_id,
                       'label': source.label or 'Zotero 合集'}
         members = {}
@@ -148,7 +177,9 @@ class SourceRegistry:
                 member = _member(paper, provenance)
                 if member.work_id:
                     members[member.work_id] = member
-        return ResolvedSource(members, label=provenance['label'])
+        return ResolvedSource(
+            members, label=provenance['label'],
+            warnings=[] if expanded else ['读不到合集树，只匹配了指定的合集，未含其子合集。'])
 
     def _atlas_cluster(self, source, keys_hint):
         """A partition of the semantic map.

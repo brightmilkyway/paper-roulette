@@ -332,12 +332,10 @@ def create_app(gateway=None, analyzer=None, store=None):
         cols = g.collections()
         if collection not in {c['key'] for c in cols}:
             raise HTTPException(422, '所选 Zotero 合集已不存在，请刷新文献库。')
-        scope = {collection}
-        while True:
-            expanded = scope | {c['key'] for c in cols if c.get('parentCollection') in scope}
-            if expanded == scope:
-                return scope
-            scope = expanded
+        # The same expansion the corpus sources use, so "a collection"
+        # cannot mean two different sets of papers.
+        from .sources import expand_collection_keys
+        return expand_collection_keys({collection}, cols)
 
     @app.get('/api/library')
     def library(q: str = '', collection: str = '', tag: str = '', journal: str = '', issue: str = '', year_from: int = 0, year_to: int = 9999, limit: int = 1000, refresh: bool = False):
