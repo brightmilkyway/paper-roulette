@@ -6,8 +6,8 @@ of how each member was found.
 """
 import pytest
 
-from paper_roulette.corpus import (Corpus, CorpusMember, Preview, SourceRef, apply_operations,
-                                   fingerprint, merge_members, summarize, work_id_for)
+from paper_roulette.corpus import (Corpus, CorpusMember, Preview, SourceRef, aliases_for, apply_operations,
+                                   fingerprint, merge_members, normalize_doi, summarize, work_id_for)
 from paper_roulette.corpus_builder import CorpusBuilder, enrich_availability
 from paper_roulette.sources import SourceError, SourceRegistry
 
@@ -51,12 +51,34 @@ def builder(**kwargs):
 
 # --- identities ---------------------------------------------------------------
 
-def test_a_work_id_prefers_the_zotero_key():
-    assert work_id_for(zotero_key='AAAA0001', doi='10.1/x') == 'zotero:AAAA0001'
+def test_a_work_id_prefers_the_doi():
+    # A DOI means the same thing in every library, so it comes first: the
+    # same paper found by its key and by its DOI has to be one work.
+    by_both = work_id_for(zotero_key='AAAA0001', doi='10.1/x')
+    by_doi = work_id_for(doi='10.1/x')
+    assert by_both == by_doi
+    assert by_both.startswith('work:')
 
 
-def test_a_work_id_falls_back_to_the_doi():
-    assert work_id_for(doi='10.1/X') == 'doi:10.1/x'
+def test_a_work_id_without_a_doi_uses_the_key():
+    assert work_id_for(zotero_key='AAAA0001').startswith('work:')
+    assert work_id_for(zotero_key='AAAA0001') != work_id_for(zotero_key='AAAA0002')
+
+
+def test_the_aliases_record_the_other_names():
+    assert aliases_for(zotero_key='AAAA0001', doi='10.1/X') == ['doi:10.1/x', 'zotero:AAAA0001']
+    assert aliases_for(zotero_key='AAAA0001') == ['zotero:AAAA0001']
+
+
+def test_a_doi_is_the_same_doi_however_it_is_spelled():
+    assert normalize_doi('10.1/X') == normalize_doi('10.1/x')
+    assert normalize_doi('https://doi.org/10.1/X') == '10.1/x'
+    assert normalize_doi('http://dx.doi.org/10.1/X') == '10.1/x'
+    assert normalize_doi('doi:10.1/X') == '10.1/x'
+    assert normalize_doi('10.1/X.') == '10.1/x'
+
+
+def test_a_work_id_is_the_same_for_a_spellable_doi():
     assert work_id_for(doi='10.1/X') == work_id_for(doi='10.1/x')
 
 

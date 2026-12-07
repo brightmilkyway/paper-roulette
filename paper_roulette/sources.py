@@ -85,9 +85,11 @@ def _member(paper, provenance) -> CorpusMember:
         'abstract_text': str(paper.get('abstract') or ''),
         'tags': bool(paper.get('tags')),
     }
+    from .corpus import aliases_for
     return CorpusMember(
         work_id=work_id_for(zotero_key=key, doi=doi),
         zotero_key=key,
+        aliases=aliases_for(zotero_key=key, doi=doi),
         doi=doi,
         title=str(paper.get('title') or ''),
         provenance=[provenance],

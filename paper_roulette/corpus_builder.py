@@ -151,6 +151,9 @@ class CorpusBuilder:
             'zotero_key': member.zotero_key,
             'doi': member.doi,
             'title': member.title,
+            # The other names this work is known by, so that a paper found
+            # by one route is recognisable by the other.
+            'aliases': member.aliases,
             'provenance': member.provenance,
             'availability': member.availability,
         }

@@ -37,21 +37,63 @@ OPERATIONS = ('union', 'intersect', 'difference')
 MEMBERSHIP_MODES = ('live', 'snapshot')
 
 
+def normalize_doi(doi: str) -> str:
+    """A DOI in the form that identifies the same work.
+
+    DOIs come in several spellings: with a resolver prefix, with a
+    trailing period, in upper case. They are the same work.
+    """
+    value = str(doi or '').strip().lower()
+    for prefix in ('https://doi.org/', 'http://doi.org/', 'https://dx.doi.org/',
+                   'http://dx.doi.org/', 'doi:'):
+        if value.startswith(prefix):
+            value = value[len(prefix):]
+            break
+    return value.strip().rstrip('.')
+
+
 def work_id_for(zotero_key: str = '', doi: str = '', external_id: str = '') -> str:
     """A stable identity for a work, whatever route it arrived by.
 
-    Zotero's key is the strongest identifier available: it is local, stable
-    across title edits, and already what the rest of the application uses.
-    A DOI is the next best for records that came from outside Zotero. The
-    external id is the last resort.
+    A DOI comes first: it means the same thing in every library, so a paper
+    that is in Zotero and also arrived from an external source is one
+    work rather than two. Zotero's key is the fallback — it is local and
+    stable across title edits, but it says nothing about the same paper in
+    another library. The external id is the last resort.
+
+    The identity is a digest rather than the identifier itself, so that
+    the shape of the id does not leak where the paper came from and the
+    aliases can be recorded beside it.
     """
+    import hashlib
+    normalized = normalize_doi(doi)
+    if normalized:
+        basis = 'doi:' + normalized
+    elif zotero_key:
+        basis = 'zotero:' + str(zotero_key)
+    elif external_id:
+        basis = 'external:' + str(external_id)
+    else:
+        return ''
+    return 'work:' + hashlib.sha256(basis.encode('utf-8')).hexdigest()[:24]
+
+
+def aliases_for(zotero_key: str = '', doi: str = '', external_id: str = '') -> list:
+    """The other names this work is known by.
+
+    The identity is one thing; the names are several. A paper found by
+    its Zotero key can be recognised by its DOI, which is what makes the
+    deduplication work when the two arrive by different routes.
+    """
+    out = []
+    normalized = normalize_doi(doi)
+    if normalized:
+        out.append('doi:' + normalized)
     if zotero_key:
-        return 'zotero:%s' % zotero_key
-    if doi:
-        return 'doi:%s' % doi.strip().lower()
+        out.append('zotero:' + str(zotero_key))
     if external_id:
-        return 'external:%s' % external_id
-    return ''
+        out.append('external:' + str(external_id))
+    return out
 
 
 def fingerprint(members) -> str:
@@ -93,8 +135,11 @@ class CorpusMember:
     zotero_key: str = ''
     doi: str = ''
     title: str = ''
+    #: The other names this work is known by — its DOI, its Zotero key.
+    #: The identity is one thing; the names are several.
+    aliases: list = field(default_factory=list)
     provenance: list = field(default_factory=list)
-    availability: dict = field(default_factory=dict)
+    availability: dict = field(default_factory=list) if False else field(default_factory=dict)
 
     def to_json(self) -> dict:
         return asdict(self)

@@ -41,13 +41,14 @@ class Store:
                                                manual_keys TEXT,
                                                created TEXT, updated TEXT);
             CREATE TABLE IF NOT EXISTS corpus_items(corpus_id TEXT, work_id TEXT, zotero_key TEXT, doi TEXT,
-                                                   title TEXT, provenance TEXT, availability TEXT,
+                                                   title TEXT, provenance TEXT, availability TEXT, aliases TEXT,
                                                    PRIMARY KEY(corpus_id, work_id));
             ''')
             db.execute("UPDATE jobs SET status='interrupted',error='应用已重启，请重新运行任务。' WHERE status IN ('queued','running')")
             # Older databases have no snapshot column. Adding one is safe:
             # the old rows keep working, they just have no snapshot.
-            for table, column, definition in (('bridges', 'session_id', 'TEXT'),
+            for table, column, definition in (('corpus_items', 'aliases', 'TEXT'),
+                                              ('bridges', 'session_id', 'TEXT'),
                                               ('bridge_suggestions', 'status_source', 'TEXT'),
                                               ('bridge_suggestions', 'status_note', 'TEXT'),
                                               ('reports', 'snapshot', 'TEXT'),
@@ -351,11 +352,17 @@ class Store:
                            row + (now(), now()))
             if members is not None:
                 for member in members:
-                    db.execute('INSERT OR REPLACE INTO corpus_items VALUES (?,?,?,?,?,?,?)', (
-                        corpus_id, member.get('work_id'), member.get('zotero_key', ''),
-                        member.get('doi', ''), str(member.get('title') or '')[:1000],
-                        json.dumps(member.get('provenance') or [], ensure_ascii=False),
-                        json.dumps(member.get('availability') or {}, ensure_ascii=False)))
+                    # Named, so that adding a column later does not break
+                    # the insert. The corpora table above does it the same
+                    # way, because the same mistake was made there first.
+                    db.execute('INSERT OR REPLACE INTO corpus_items'
+                               '(corpus_id,work_id,zotero_key,doi,title,provenance,availability,aliases)'
+                               ' VALUES (?,?,?,?,?,?,?,?)', (
+                                   corpus_id, member.get('work_id'), member.get('zotero_key', ''),
+                                   member.get('doi', ''), str(member.get('title') or '')[:1000],
+                                   json.dumps(member.get('provenance') or [], ensure_ascii=False),
+                                   json.dumps(member.get('availability') or {}, ensure_ascii=False),
+                                   json.dumps(member.get('aliases') or [], ensure_ascii=False)))
         return self.corpus(corpus_id)
 
     def corpus(self, corpus_id):
@@ -364,8 +371,13 @@ class Store:
             if not row:
                 return None
             members = [dict(item) for item in db.execute(
-                'SELECT work_id, zotero_key, doi, title, provenance, availability '
+                'SELECT work_id, zotero_key, doi, title, provenance, availability, aliases '
                 'FROM corpus_items WHERE corpus_id=?', (corpus_id,))]
+            for member in members:
+                try:
+                    member['aliases'] = json.loads(member.get('aliases') or '[]')
+                except (ValueError, TypeError):
+                    member['aliases'] = []
         data = dict(row)
         for field in ('sources', 'filters', 'operations', 'manual_keys'):
             try:
@@ -523,6 +535,34 @@ class Store:
                            'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
                            row + (now(), now()))
         return self.session(session_id)
+
+    def migrate_member_identities(self, doi_by_key=None):
+        """Bring stored member identities up to the current scheme.
+
+        The identities are recomputed from the paper's DOI where there is
+        one, and from its Zotero key otherwise. A member whose identity is
+        already current is left alone.
+
+        Returns how many rows changed.
+        """
+        from .corpus import aliases_for, work_id_for
+        lookup = dict(doi_by_key or {})
+        changed = 0
+        with self.db() as db:
+            rows = db.execute('SELECT corpus_id, work_id, zotero_key, doi FROM corpus_items').fetchall()
+            for row in rows:
+                zotero_key = str(row['zotero_key'] or '')
+                doi = str(row['doi'] or '') or str(lookup.get(zotero_key, '') or '')
+                current = work_id_for(zotero_key=zotero_key, doi=doi)
+                if not current or current == row['work_id']:
+                    continue
+                db.execute('UPDATE corpus_items SET work_id=?, doi=?, aliases=? '
+                           'WHERE corpus_id=? AND work_id=?',
+                           (current, doi, json.dumps(aliases_for(zotero_key=zotero_key, doi=doi),
+                                                    ensure_ascii=False),
+                            row['corpus_id'], row['work_id']))
+                changed += 1
+        return changed
 
     def session(self, session_id):
         with self.db() as db:

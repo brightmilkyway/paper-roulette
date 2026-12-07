@@ -23,6 +23,7 @@ from . import settings
 from . import attach
 from . import figures
 from .corpus import SourceRef
+from .corpus import aliases_for, work_id_for
 from .snapshot import build_snapshot, snapshot_from_keys, compare_to_library, describe as describe_snapshot
 from .corpus_builder import CorpusBuilder, enrich_availability
 from .sources import SourceError, SourceRegistry
@@ -277,6 +278,22 @@ def create_app(gateway=None, analyzer=None, store=None):
     app.state.semantic_cache = {}
     app.state.semantic_cache_ttl = 900.0
     g, a, s = app.state.gateway, app.state.analyzer, app.state.store
+    # The stored member identities are brought up to the current scheme:
+    # they used to be the Zotero key, and a DOI is what makes the same
+    # paper recognisable by two routes. A store that cannot be migrated
+    # is a store whose collections may be off, so it is reported rather
+    # than allowed to stop the application from starting.
+    try:
+        dois = {}
+        for paper in (g.items() if not demo_mode else []):
+            key = str(paper.get('key') or '')
+            if key and paper.get('doi'):
+                dois[key] = paper['doi']
+        changed = s.migrate_member_identities(dois)
+        if changed:
+            print('已更新 %d 条研究集合成员的身份' % changed)
+    except Exception as exc:
+        print('研究集合成员身份未能更新：%s' % str(exc)[:200])
 
     @app.middleware('http')
     async def local_only(request: Request, call_next):
@@ -1421,8 +1438,21 @@ def create_app(gateway=None, analyzer=None, store=None):
                 pass
             for key in processed:
                 if key not in known:
-                    members.append({'work_id': 'zotero:%s' % key, 'zotero_key': key,
-                                    'doi': '', 'title': titles.get(key, ''),
+                    # The identity comes from the same function the corpus
+                    # uses, so a paper in both has one identity rather than
+                    # two spellings of it.
+                    doi = ''
+                    try:
+                        for paper in g.items():
+                            if paper.get('key') == key:
+                                doi = paper.get('doi') or ''
+                                break
+                    except Exception:
+                        doi = ''
+                    members.append({'work_id': work_id_for(zotero_key=key, doi=doi),
+                                    'zotero_key': key,
+                                    'doi': doi, 'title': titles.get(key, ''),
+                                    'aliases': aliases_for(zotero_key=key, doi=doi),
                                     'provenance': [], 'availability': {}})
             snapshot = build_snapshot(members, corpus_id=corpus_id,
                                       corpus_version=corpus_version,

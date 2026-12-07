@@ -46,7 +46,9 @@ def test_a_manual_source_resolves_to_the_chosen_papers():
     builder = CorpusBuilder(registry, registry.gateway)
     members, warnings, complete = builder.resolve_sources(
         [SourceRef('manual', '', '手动选择')], [], keys_hint=['AAAA0001', 'CCCC0003'])
-    assert set(members) == {'zotero:AAAA0001', 'zotero:CCCC0003'}
+    # The identity is a digest now, so the test compares the papers rather
+    # than the spelling of the identity.
+    assert {member.zotero_key for member in members.values()} == {'AAAA0001', 'CCCC0003'}
 
 
 def test_a_build_with_keys_hint_keeps_the_hand_picked_papers():
