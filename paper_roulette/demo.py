@@ -409,6 +409,15 @@ class DemoGateway:
     真实 Zotero 库。
     """
 
+    def indexed_keys(self) -> set:
+        """The demo papers have vectors: the map projects them.
+
+        Without this the capability check said none of them could be
+        projected, while the map was drawing them — the demo contradicting
+        itself.
+        """
+        return {paper["key"] for paper in DEMO_PAPERS}
+
     def __init__(self, *, library: dict | None = None):
         self.library = dict(library or _LIBRARY)
         self._by_key = {paper["key"]: paper for paper in DEMO_PAPERS}

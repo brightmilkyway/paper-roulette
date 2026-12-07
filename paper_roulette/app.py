@@ -238,7 +238,11 @@ def create_app(gateway=None, analyzer=None, store=None):
     app = FastAPI(title='Paper Roulette', docs_url=None, redoc_url=None)
     app.state.gateway = gateway or ZoteroGateway()
     app.state.analyzer = analyzer or Analyzer()
-    app.state.store = store or Store(DATA / 'discoveries.sqlite')
+    # The demo mode gets its own store. Sharing one meant a demo run wrote
+    # into the file the real runs use, so a screenshot of the demo could
+    # show a collection built from the real library.
+    app.state.store = store or Store(
+        DATA / ('discoveries-demo.sqlite' if demo_mode else 'discoveries.sqlite'))
     app.state.demo = demo_mode
     app.state.token = secrets.token_urlsafe(32)
     app.state.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='paper-review')

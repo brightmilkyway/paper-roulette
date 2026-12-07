@@ -21,7 +21,7 @@ h1,h2,h3{margin:0}
 .button.ghost{background:transparent;color:#4a6741;border-color:#c7d3b5}
 .button.small{padding:5px 10px;font-size:11px}
 .notice{margin:0;padding:12px 26px;background:#f7e9df;border-bottom:1px solid #e7cdbb;color:#8a4b32;font-size:12px}
-.layout{flex:1 1 auto;display:grid;grid-template-columns:minmax(0,1.55fr) minmax(360px,1fr);gap:14px;padding:14px 20px 8px;min-height:0}
+.layout{flex:1 1 auto;display:grid;grid-template-columns:minmax(0,2.1fr) minmax(340px,1fr);gap:14px;padding:14px 20px 8px;min-height:0}
 .panel{background:var(--white);border:1px solid var(--line);border-radius:11px;display:flex;flex-direction:column;min-height:0;min-width:0}
 .map-panel{padding:18px 20px 12px}
 .panel-heading{display:flex;justify-content:space-between;align-items:flex-start;gap:14px;flex-wrap:wrap}
@@ -38,6 +38,14 @@ select,input[type=search],input[type=text]{border:1px solid #dce2d2;background:#
 .quality-main span{font-size:11px;color:#6f7d68;margin-left:6px}
 .quality-note{margin:0;font-size:11px;color:#7c8a72;flex:1 1 260px;min-width:200px}
 .quality-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-top:12px;width:100%}
+/* The diagnostics are for someone who wants them. On arrival they are
+   folded away, because the first thing a reader needs is the map. */
+details.quality-panel>summary{cursor:pointer;list-style:none;display:flex;align-items:center;gap:8px;font-size:11px;color:#6b7359}
+details.quality-panel>summary::-webkit-details-marker{display:none}
+details.quality-panel>summary::before{content:'▸';font-size:9px;transition:transform .15s}
+details.quality-panel[open]>summary::before{transform:rotate(90deg)}
+.quality-warnings{margin:8px 0 0;padding:0;list-style:none}
+.quality-warnings li{font-size:11px;color:#6b7359;padding:3px 0;border-top:1px solid #eef1e7}
 .metric{background:#f8faf4;border:1px solid #e3e8da;border-radius:6px;padding:9px 12px;display:flex;flex-direction:column;gap:2px}
 .metric-name{font-size:10px;letter-spacing:.6px;color:#7d8a72}
 .metric-value{font-size:19px;font-family:var(--serif);color:#33452f}

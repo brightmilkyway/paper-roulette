@@ -79,7 +79,7 @@ async function renderCorpusStudio(){
     const avail=d.availability||{};
     const sourceRows=Object.entries(d.by_source||{}).map(([label,slot])=>`<tr><td>${esc(label)}</td><td>${slot.members||0}</td><td>${slot.unique||0}</td></tr>`).join('');
     const versions=(d.versions||[]).map(v=>`<tr><td>v${v.version}</td><td>${esc(String(v.previous_fingerprint||'').slice(0,8)||'（新建）')}</td><td>${esc(String(v.fingerprint||'').slice(0,8))}</td><td>${esc(String(v.created||'').slice(0,19).replace('T',' '))}</td></tr>`).join('');
-    const capRows=Object.entries(avail).map(([name,slot])=>`<tr><td>${esc(capabilityLabel(name))}</td><td>${slot.available!==undefined?slot.available:slot.yes}</td><td>${slot.unavailable!==undefined?slot.unavailable:slot.no}</td><td>${slot.unknown||0}</td></tr>`).join('');
+    const capRows=Object.entries(avail).filter(([name])=>!CAPABILITY_HIDDEN.includes(name)).map(([name,slot])=>`<tr><td>${esc(capabilityLabel(name))}</td><td>${slot.available!==undefined?slot.available:slot.yes}</td><td>${slot.unavailable!==undefined?slot.unavailable:slot.no}</td><td>${slot.unknown||0}</td></tr>`).join('');
     detail.innerHTML=`<div class="studio-detail">
       <div class="studio-detail-head"><h2>${esc(d.name)}</h2><span class="tiny-tag">${esc(d.membership_mode)} · v${d.corpus_version} · ${d.member_count} 篇</span></div>
       <p class="helper">${esc(d.description||'（没有说明）')}</p>
@@ -130,7 +130,15 @@ async function renderCorpusStudio(){
   };
   await render();
 }
-function capabilityLabel(name){return ({metadata:'题录',abstract:'摘要',vector:'向量',fulltext:'全文',year:'年份',item_type:'类型',journal:'刊名',tags:'标签'})[name]||name;}
+// What each capability is called, for a person rather than for the API.
+// `journal` and `journal_name` are the same fact — whether a venue is
+// recorded, and what it is — so the table shows one row for it.
+const CAPABILITY_NAMES = {metadata:'题录',abstract:'摘要',vector:'向量',fulltext:'全文',
+  year:'年份',item_type:'类型',journal:'刊名',journal_name:'刊名',tags:'标签',authors:'作者'};
+// The same fact under two names; the first one carries the count that
+// matters and the second is not shown again.
+const CAPABILITY_HIDDEN = ['journal_name','abstract_text'];
+function capabilityLabel(name){return CAPABILITY_NAMES[name]||name;}
 async function renderDiscovery(){$('#content').replaceChildren($('#discovery-template').content.cloneNode(true));$('#today').textContent=new Intl.DateTimeFormat('zh-CN',{month:'long',day:'numeric',weekday:'long'}).format(new Date());$('#library-total').textContent=state.papers.length;$$('[data-mode]').forEach(b=>b.onclick=()=>{state.mode=b.dataset.mode;$$('[data-mode]').forEach(x=>x.classList.toggle('active',x===b));renderMode()});renderMode();bindIndexCard();$('#draw').onclick=action(drawPaper);const discoveries=await api('/discoveries');const keys=[...new Set(discoveries.history.filter(h=>h.kind==='draw').map(h=>h.paper_key))].slice(0,3);const papers=keys.map(k=>state.papers.find(p=>p.key===k)).filter(Boolean);$('#recent-papers').innerHTML=papers.length?papers.map(card).join(''):empty('还没有偶遇记录。抽一篇论文，让探索开始。');bindCards($('#recent-papers'));}
 async function loadIndexInfo(){const info=$('#index-info');if(!info)return;try{const s=await api('/index/status');if(!s.available){info.textContent='索引状态不可用：'+(s.error||'未知原因');return}const parts=[(s.documents||'?')+' 个文本块','模型 '+(s.model||'?')];if(s.last_update)parts.push('上次更新 '+String(s.last_update).slice(0,19).replace('T',' '));if(s.running)parts.push('有更新正在进行');info.innerHTML=esc(parts.join(' · '))+'<br><span class="coverage">新入库的文献需更新索引后才能被语义检索召回；更新只处理新增与变更的条目。</span>'}catch(e){info.textContent='读取索引状态失败：'+e.message}}
 function bindIndexCard(){loadIndexInfo();const run=async force=>{if(!confirm(force?'整库重建会重新嵌入全部条目，非常慢（可能 20 分钟以上）并消耗嵌入额度。确定继续？':'将更新语义索引（只处理新增与变更的条目）。确定继续？'))return;const r=await api('/index/update',{confirm:true,force});notice('索引更新已开始，进度显示在卡片里。');watchJob(r.job_id,'#index-info','#index-info')};const u=$('#index-update'),b=$('#index-rebuild');if(u)u.onclick=action(()=>run(false));if(b)b.onclick=action(()=>run(true))}
@@ -562,29 +570,116 @@ function renderWordCloud(terms, host){
     return;
   }
   state.wordTerms=terms;
+  const picked=state.pickedTerms||[];
+  host.innerHTML=`<div class="word-cloud" id="word-cloud-canvas"></div>
+    <p class="helper">共 ${terms.length} 个词；词越大，说明它在越多篇文献里出现过。点词选中，再点取消。</p>`;
+  const cloud=host.querySelector('#word-cloud-canvas');
+  if(!cloud) return;
+  // The library lays the words out itself: it measures each one and
+  // finds a place that does not overlap. The DOM route keeps them real
+  // elements, so they can be clicked and read.
+  if(typeof WordCloud!=='function'){
+    cloud.innerHTML='<p class="helper">词云组件没有加载。</p>';
+    renderPickedTerms();
+    return;
+  }
   const counts=terms.map(t=>Number(t.count)||0);
   const max=Math.max(...counts), min=Math.min(...counts);
-  const size=count=>{
-    const ratio=(count-min)/Math.max(1,max-min);
-    return (terms.length>60?14:16)+22*ratio;
-  };
-  host.innerHTML=`<div class="word-cloud">${terms.map(t=>
-    `<button type="button" class="word-bubble${(state.pickedTerms||[]).includes(t.term)?' picked':''}"
-      data-term="${esc(t.term)}" data-count="${t.count}"
-      style="font-size:${size(Number(t.count)||0).toFixed(1)}px"
-      title="${esc(t.term)} · ${t.count} 篇文献">${esc(t.term)}</button>`).join('')}</div>
-    <p class="helper">共 ${terms.length} 个词；词越大，说明它在越多篇文献里出现过。</p>`;
-  host.querySelectorAll('.word-bubble').forEach(button=>button.onclick=()=>{
-    const term=button.dataset.term;
-    state.pickedTerms=state.pickedTerms||[];
-    if(state.pickedTerms.includes(term)){
-      state.pickedTerms=state.pickedTerms.filter(t=>t!==term);
-    }else if(state.pickedTerms.length<20){
-      state.pickedTerms.push(term);
-    }
-    renderWordCloud(terms,host);
+  const list=terms.map(t=>[t.term,Number(t.count)||0]);
+  const drawn=[];
+  WordCloud(cloud,{
+    list:list,
+    // The size carries the count, spread over a readable range.
+    weightFactor:function(weight){
+      const ratio=(weight-min)/Math.max(1,max-min);
+      return 12+22*ratio;
+    },
+    gridSize:9,
+    color:function(word){
+      const chosen=picked.includes(word);
+      return chosen?'#2f4a1e':(word.length>6?'#6b7359':'#3d4a33');
+    },
+    fontFamily:'"Microsoft YaHei","PingFang SC","Hiragino Sans GB","Noto Sans CJK SC",sans-serif',
+    backgroundColor:'transparent',
+    clearCanvas:true,
+    drawOutOfBound:false,
+    // `shrinkToFit` recurses forever when a word cannot be placed: the
+    // weight shrinks but the font size has a floor, so the size never
+    // changes and the recursion never ends. A word that does not fit is
+    // simply not drawn.
+    shrinkToFit:false,
+    minSize:11,
+    ellipseRatio:0.6,
+    minRotation:-Math.PI/2,
+    maxRotation:-Math.PI/2,
+    rotationSteps:1,
+    // A library that is mostly Chinese: a turned Chinese word has its
+    // characters turned too, and every one of them costs the reader a
+    // tilt of the head. A few turned words keep some texture.
+    rotateRatio:0.12,
+    hover:function(item){ cloud.style.cursor='pointer'; },
+    classes:function(word){ return 'word-bubble'+(picked.includes(word)?' picked':''); },
+    // The library fires this once per click on a drawn word. It changes
+    // the state and nothing else: redrawing from here would call the
+    // handler again, and the page would fill with copies of the cloud.
+    click:function(item){
+      // State only. Redrawing here would leave the container with the
+      // library's click listener plus the new one's, and the next click
+      // would run both.
+      const term=Array.isArray(item)?item[0]:item.word;
+      togglePickedTerm(term);
+      scheduleWordCloudRedraw(terms,host);
+    },
+  });
+  // The library puts the words in as spans; make them behave as buttons.
+  cloud.querySelectorAll('.word-bubble').forEach(span=>{
+    span.setAttribute('role','button');
+    span.setAttribute('tabindex','0');
+    const term=span.textContent.trim();
+    span.title=term+' · '+(terms.find(t=>t.term===term)?.count||0)+' 篇文献';
+    span.onclick=event=>{
+      // The library's own handler deals with the mouse; it knows which
+      // word was clicked. This one serves the keyboard, and stops the
+      // event so the two do not both run.
+      if(event.detail === 0) return;
+      event.stopPropagation();
+      togglePickedTerm(term);
+      scheduleWordCloudRedraw(terms,host);
+    };
+    span.onkeydown=event=>{
+      if(event.key==='Enter'||event.key===' '){
+        event.preventDefault();
+        event.stopPropagation();
+        togglePickedTerm(term);
+        scheduleWordCloudRedraw(terms,host);
+      }
+    };
   });
   renderPickedTerms();
+}
+
+// A redraw scheduled rather than immediate: the library's click handler
+// fires while it is still placing words, and redrawing from inside that
+// call re-enters the placement.
+function scheduleWordCloudRedraw(terms,host){
+  if(window.__wordCloudTimer) clearTimeout(window.__wordCloudTimer);
+  window.__wordCloudTimer=setTimeout(()=>{
+    // The library binds its click handler to the container. Emptying the
+    // container first lets its `wordcloudstart` handler remove the
+    // listener it added last time; otherwise each redraw leaves one
+    // behind and the next click runs them all.
+    const cloud=host&&host.querySelector('#word-cloud-canvas');
+    if(cloud) cloud.innerHTML='';
+    renderWordCloud(terms,host);
+  },60);
+}
+function togglePickedTerm(term){
+  state.pickedTerms=state.pickedTerms||[];
+  if(state.pickedTerms.includes(term)){
+    state.pickedTerms=state.pickedTerms.filter(t=>t!==term);
+  }else if(state.pickedTerms.length<20){
+    state.pickedTerms.push(term);
+  }
 }
 
 function renderPickedTerms(){
@@ -605,7 +700,9 @@ async function loadWordCloud(){
   if(!host) return;
   host.innerHTML='<p class="loading"><span class="spinner"></span>正在读取词汇…</p>';
   try{
-    const value=await api('/words');
+    // Ninety words rather than the default hundred and twenty: at a
+    // hundred and twenty the box is about 86% full and the words collide.
+    const value=await api('/words?limit=90');
     state.pickedTerms=state.pickedTerms||[];
     renderWordCloud(value.terms||[], host);
   }catch(error){

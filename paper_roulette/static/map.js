@@ -168,13 +168,20 @@ function fitView() {
 
 function resize() {
   const rect = $('#viewport').getBoundingClientRect();
+  const before = { w: size.w, h: size.h };
   dpr = window.devicePixelRatio || 1;
   size = { w: Math.max(1, Math.round(rect.width)), h: Math.max(1, Math.round(rect.height)) };
   canvas.width = Math.round(size.w * dpr);
   canvas.height = Math.round(size.h * dpr);
   canvas.style.width = size.w + 'px';
   canvas.style.height = size.h + 'px';
-  if (!state.view) fitView();
+  // A view fitted to a canvas that no longer exists is not a view worth
+  // keeping. Small changes keep it, so a gentle window resize does not
+  // throw away where the reader had scrolled to.
+  const shifted = before.w && before.h &&
+    (Math.abs(size.w - before.w) / before.w > 0.25 ||
+     Math.abs(size.h - before.h) / before.h > 0.25);
+  if (!state.view || shifted) fitView();
   state.dirty = true;
   draw();
 }
@@ -346,8 +353,16 @@ function renderQuality() {
         + warnings.map(w => `<li>${esc(w)}</li>`).join('') + '</ul>'
       : '';
   }
+  // The count goes on the summary rather than opening the panel: opening
+  // it shortens the canvas, and the view was already fitted to the taller
+  // one — which left the points piled at the bottom of an empty map.
   const panel = document.getElementById('quality-panel');
-  if (panel && warnings.length) panel.open = true;
+  const summary = panel ? panel.querySelector('summary') : null;
+  if (summary) {
+    summary.textContent = warnings.length
+      ? `计算详情与提示 · ${warnings.length} 条`
+      : '计算详情与提示';
+  }
 }
 
 function chooseCorpusForMap(){
@@ -725,6 +740,12 @@ function bindControls() {
     if (point) select(point, { center: true });
   });
   window.addEventListener('resize', resize);
+// The window is not the only thing that changes the viewport's size: the
+// diagnostics panel opens and closes, and the layout reflows.
+if (typeof ResizeObserver === 'function') {
+  const viewport = document.getElementById('viewport');
+  if (viewport) new ResizeObserver(() => resize()).observe(viewport);
+}
 }
 
 function unmappedRows(libraryItems) {
