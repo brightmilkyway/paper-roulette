@@ -1,0 +1,7 @@
+# What the tests need.
+#
+# The application itself needs httpx, fastapi, uvicorn, pyyaml and numpy.
+# The worker scripts run under the tool Python, which is separate: it has
+# chromadb and the Zotero bindings, and it must not get sklearn.
+-r requirements.txt
+pytest>=8.0

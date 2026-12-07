@@ -97,6 +97,20 @@ class SourceRegistry:
             raise SourceError('未知的来源类型：%s' % source.source_type, 'unknown_source')
         return handler(source, keys_hint)
 
+    #: Set by the caller to a callable returning the current partition
+    #: signature. Without it a partition cannot be checked, and a source
+    #: that names one is resolved by number alone.
+    partition_signatures = None
+
+    def partition_signature(self) -> str:
+        """The signature of the current Atlas computation, if known."""
+        if self.partition_signatures is None:
+            return ''
+        try:
+            return str(self.partition_signatures() or '')
+        except Exception:
+            return ''
+
     # --- the sources --------------------------------------------------------
 
     def _zotero_all(self, source, keys_hint):
@@ -141,11 +155,28 @@ class SourceRegistry:
         """
         if self.atlas is None:
             raise SourceError('语义地图尚未就绪，无法取用分区。', 'atlas_unavailable')
+        raw = str(source.source_id or '')
+        given_signature = ''
+        if '@' in raw:
+            raw, given_signature = raw.split('@', 1)
+            given_signature = given_signature.strip()
         try:
-            cluster_id = int(str(source.source_id).split('@')[0])
+            cluster_id = int(raw)
         except (TypeError, ValueError):
             raise SourceError('分区编号无法识别。', 'bad_cluster') from None
         buckets = self.atlas()
+        # A partition number means a different set of papers after the
+        # parameters change, so the signature decides whether this source
+        # still means what it meant when it was chosen.
+        if given_signature:
+            current = self.partition_signature()
+            if current and given_signature != current:
+                raise SourceError(
+                    '这个分区来自另一次计算（%s），当前计算是 %s。'
+                    '分区编号会随参数变化而重新分配，所以旧的「分区 %d」'
+                    '现在可能是另一组文献。请重新选择分区，或改用快照。'
+                    % (given_signature, current, cluster_id + 1),
+                    'cluster_signature_mismatch')
         if cluster_id not in buckets:
             available = sorted(buckets)
             raise SourceError('分区 %d 在当前计算中不存在（现有分区：%s）。'

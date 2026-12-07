@@ -31,6 +31,7 @@ class Store:
             CREATE TABLE IF NOT EXISTS corpora(id TEXT PRIMARY KEY, name TEXT, description TEXT, membership_mode TEXT,
                                                sources TEXT, filters TEXT, operations TEXT,
                                                corpus_version INTEGER, corpus_fingerprint TEXT,
+                                               manual_keys TEXT,
                                                created TEXT, updated TEXT);
             CREATE TABLE IF NOT EXISTS corpus_items(corpus_id TEXT, work_id TEXT, zotero_key TEXT, doi TEXT,
                                                    title TEXT, provenance TEXT, availability TEXT,
@@ -45,6 +46,15 @@ class Store:
                 columns = {row['name'] for row in db.execute('PRAGMA table_info(%s)' % table)}
                 if column not in columns:
                     db.execute('ALTER TABLE %s ADD COLUMN %s %s' % (table, column, definition))
+            # The refresh history of a corpus. A corpus whose members change
+            # silently is the thing this makes visible.
+            db.execute('CREATE TABLE IF NOT EXISTS corpus_versions('
+                       'corpus_id TEXT, version INTEGER, fingerprint TEXT, '
+                       'previous_fingerprint TEXT, created TEXT, '
+                       'PRIMARY KEY(corpus_id, version))')
+            columns = {row['name'] for row in db.execute('PRAGMA table_info(corpora)')}
+            if 'manual_keys' not in columns:
+                db.execute('ALTER TABLE corpora ADD COLUMN manual_keys TEXT')
 
     @contextmanager
     def db(self):
@@ -308,17 +318,27 @@ class Store:
                json.dumps(data.get('filters') or {}, ensure_ascii=False),
                json.dumps(data.get('operations') or [], ensure_ascii=False),
                int(data.get('corpus_version') or 1),
-               str(data.get('corpus_fingerprint') or ''))
+               str(data.get('corpus_fingerprint') or ''),
+               json.dumps(data.get('manual_keys') or [], ensure_ascii=False))
+        #: Named, so that adding a column later does not break the insert.
+        #: `created` and `updated` are set by this method and are not part
+        #: of the row above, so they are added here.
+        columns = ('id', 'name', 'description', 'membership_mode', 'sources', 'filters',
+                   'operations', 'corpus_version', 'corpus_fingerprint', 'manual_keys',
+                   'created', 'updated')
         with self.db() as db:
             existing = db.execute('SELECT id FROM corpora WHERE id=?', (corpus_id,)).fetchone()
             if existing:
                 db.execute('UPDATE corpora SET name=?,description=?,membership_mode=?,sources=?,filters=?,'
-                           'operations=?,corpus_version=?,corpus_fingerprint=?,updated=? WHERE id=?',
+                           'operations=?,corpus_version=?,corpus_fingerprint=?,manual_keys=?,'
+                           'updated=? WHERE id=?',
                            row[1:] + (now(), corpus_id))
                 if members is not None:
                     db.execute('DELETE FROM corpus_items WHERE corpus_id=?', (corpus_id,))
             else:
-                db.execute('INSERT INTO corpora VALUES (?,?,?,?,?,?,?,?,?,?,?)', row + (now(), now()))
+                db.execute('INSERT INTO corpora (%s) VALUES (%s)'
+                           % (','.join(columns), ','.join('?' * len(columns))),
+                           row + (now(), now()))
             if members is not None:
                 for member in members:
                     db.execute('INSERT OR REPLACE INTO corpus_items VALUES (?,?,?,?,?,?,?)', (
@@ -337,17 +357,22 @@ class Store:
                 'SELECT work_id, zotero_key, doi, title, provenance, availability '
                 'FROM corpus_items WHERE corpus_id=?', (corpus_id,))]
         data = dict(row)
-        for field in ('sources', 'filters', 'operations'):
+        for field in ('sources', 'filters', 'operations', 'manual_keys'):
             try:
                 data[field] = json.loads(data.get(field) or ('[]' if field != 'filters' else '{}'))
-            except ValueError:
+            except (ValueError, TypeError):
                 data[field] = [] if field != 'filters' else {}
+        # Each field has its own default, and the conditional belongs
+        # outside the `or`: `a or '[]' if x else '{}'` parses as
+        # `(a or '[]') if x else '{}'`, which made availability always come
+        # back as an empty dict no matter what was stored.
+        defaults = {'provenance': [], 'availability': {}}
         for member in members:
-            for field in ('provenance', 'availability'):
+            for field, default in defaults.items():
                 try:
-                    member[field] = json.loads(member.get(field) or '[]' if field == 'provenance' else '{}')
-                except ValueError:
-                    member[field] = [] if field == 'provenance' else {}
+                    member[field] = json.loads(member.get(field) or json.dumps(default))
+                except (ValueError, TypeError):
+                    member[field] = default
         data['members'] = members
         return data
 
@@ -363,6 +388,56 @@ class Store:
         for row in rows:
             row['member_count'] = counts.get(row['id'], 0)
         return rows
+
+    def corpus_versions(self, corpus_id: str) -> list:
+        """The refresh history of a corpus, newest first.
+
+        Each entry says what changed: the version, the new and previous
+        fingerprints, and when. A corpus whose members change silently is
+        the thing this makes visible.
+        """
+        with self.db() as db:
+            rows = db.execute('SELECT version, fingerprint, previous_fingerprint, created '
+                              'FROM corpus_versions WHERE corpus_id=? ORDER BY version DESC',
+                              (corpus_id,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def record_corpus_version(self, corpus_id: str, version: int, fingerprint: str,
+                              previous_fingerprint: str = '') -> None:
+        """Note that a corpus's members changed."""
+        with self.db() as db:
+            db.execute('INSERT OR REPLACE INTO corpus_versions '
+                       '(corpus_id, version, fingerprint, previous_fingerprint, created) '
+                       'VALUES (?,?,?,?,?)',
+                       (corpus_id, int(version), str(fingerprint),
+                        str(previous_fingerprint or ''), now()))
+
+    def sweep_temporary_corpora(self, keep: int = 20) -> int:
+        """Remove unnamed corpora that nothing refers to.
+
+        A temporary corpus has no name the user chose, and no report
+        points at it. Named corpora and corpora a report used are left
+        alone: those are the user's.
+
+        The newest few are kept as well, so a corpus created a moment ago
+        by a still-open page is not swept from under it.
+        """
+        with self.db() as db:
+            rows = db.execute('SELECT id, name FROM corpora ORDER BY updated DESC').fetchall()
+            referenced = set()
+            for row in db.execute('SELECT corpus_id FROM reports WHERE corpus_id IS NOT NULL '
+                                  'AND corpus_id != ""').fetchall():
+                referenced.add(row['corpus_id'])
+        removed = 0
+        temporary = [row['id'] for row in rows
+                     if not str(row['name'] or '').strip()
+                     and row['id'] not in referenced]
+        # Keep the newest ones regardless of name: they may be in use by a
+        # page that has just been opened.
+        for corpus_id in temporary[max(0, len(temporary) - keep):]:
+            if self.delete_corpus(corpus_id):
+                removed += 1
+        return removed
 
     def delete_corpus(self, corpus_id):
         with self.db() as db:

@@ -64,14 +64,16 @@
       </div>
     </div>
 
-    <div class="quality" id="quality">
+    <details class="quality quality-panel" id="quality-panel">
+      <summary>计算详情与提示</summary>
       <div class="quality-main">
         <strong id="explained-share">—</strong>
         <span id="explained-label">的前两维解释比例</span>
       </div>
       <p class="quality-note" id="explained-note">正在计算…</p>
       <div class="quality-metrics" id="quality-metrics"></div>
-    </div>
+      <div id="quality-warnings"></div>
+    </details>
 
     <div class="viewport" id="viewport">
       <canvas id="canvas" aria-label="文献语义散点图"></canvas>

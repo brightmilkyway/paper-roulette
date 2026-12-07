@@ -460,11 +460,30 @@ def create_app(gateway=None, analyzer=None, store=None):
                 except Exception:
                     return {}
 
-            builder = CorpusBuilder(SourceRegistry(g, store=s), g,
+            registry = SourceRegistry(g, store=s)
+            builder = CorpusBuilder(registry, g,
                                     atlas_clusters=atlas_clusters,
                                     indexed_keys=indexed_keys)
+            # A partition is only meaningful together with the computation
+            # that produced it, so the registry has to be able to say which
+            # computation is current.
+            registry.partition_signatures = atlas_signature
             app.state.corpus_builder = builder
         return builder
+
+    def atlas_signature() -> str:
+        """The signature of the current Atlas computation.
+
+        Taken from the map module's cached result, so it describes the
+        partition numbers the user actually saw. Empty when the map has
+        not been built, in which case a partition cannot be checked and
+        is resolved by number alone.
+        """
+        try:
+            from . import map_routes
+            return str(getattr(map_routes, 'current_signature', '') or '')
+        except Exception:
+            return ''
 
     def indexed_keys():
         """The papers that have a semantic vector.
@@ -507,7 +526,10 @@ def create_app(gateway=None, analyzer=None, store=None):
                 body.get('sources') or [], body.get('operations') or [],
                 body.get('filters') or {}, name=name,
                 description=str(body.get('description') or ''),
-                membership_mode=str(body.get('membership_mode') or 'live'))
+                membership_mode=str(body.get('membership_mode') or 'live'),
+                # The preview took the hand-picked papers; the build has to
+                # take them too, or what the user saw is not what they got.
+                keys_hint=body.get('manual_keys'))
         except SourceError as exc:
             raise HTTPException(422, exc.message) from exc
         except ValueError as exc:
@@ -516,7 +538,10 @@ def create_app(gateway=None, analyzer=None, store=None):
                   'description': corpus.description, 'membership_mode': corpus.membership_mode,
                   'sources': [s.to_json() for s in corpus.sources], 'filters': corpus.filters,
                   'operations': corpus.operations, 'corpus_version': corpus.corpus_version,
-                  'corpus_fingerprint': corpus.corpus_fingerprint}
+                  'corpus_fingerprint': corpus.corpus_fingerprint,
+                  # The keys the hand-picked papers were chosen from. A
+                  # corpus is its rules, so the rules have to be kept.
+                  'manual_keys': list(body.get('manual_keys') or [])}
         stored = s.save_corpus(record, corpus.members)
         stored['corpus_id'] = stored.pop('id', corpus.corpus_id)
         stored['warnings'] = getattr(corpus, 'warnings', [])
@@ -542,6 +567,77 @@ def create_app(gateway=None, analyzer=None, store=None):
         result = preview.to_json()
         result['multi_source'] = getattr(preview, 'multi_source', 0)
         return result
+
+    @app.post('/api/corpora/{corpus_id}/refresh')
+    def refresh_corpus(corpus_id: str):
+        """Resolve a live corpus again and record what changed.
+
+        A snapshot is not refreshed: its members are the point of it. The
+        answer says which it was, so the interface does not have to guess.
+        """
+        row = s.corpus(corpus_id)
+        if row is None:
+            raise HTTPException(404, '研究集合不存在。')
+        mode = str(row.get('membership_mode') or 'live')
+        if mode != 'live':
+            return {'corpus_id': corpus_id, 'refreshed': False,
+                    'membership_mode': mode,
+                    'message': '这是快照，成员固定不变。'
+                               '要跟着来源变化，请新建一个动态集合。',
+                    'member_count': len(row.get('members') or [])}
+        builder = corpus_builder()
+        try:
+            corpus = builder.build(
+                row.get('sources') or [], row.get('operations') or [],
+                row.get('filters') or {},
+                name=str(row.get('name') or ''),
+                description=str(row.get('description') or ''),
+                membership_mode=mode,
+                # The keys the manual source was built from, not the
+                # members: resolving the manual source from the members
+                # would make the manual part unchangeable.
+                keys_hint=list(row.get('manual_keys') or []),
+                corpus_id=corpus_id)
+        except SourceError as exc:
+            raise HTTPException(422, exc.message) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+        previous = str(row.get('corpus_fingerprint') or '')
+        current = corpus.corpus_fingerprint
+        changed = previous != current
+        version = int(row.get('corpus_version') or 1)
+        if changed:
+            version += 1
+        record = {'corpus_id': corpus_id, 'name': corpus.name,
+                  'description': corpus.description, 'membership_mode': corpus.membership_mode,
+                  'sources': [s.to_json() for s in corpus.sources], 'filters': corpus.filters,
+                  'operations': corpus.operations, 'corpus_version': version,
+                  'corpus_fingerprint': current,
+                  'manual_keys': list(row.get('manual_keys') or [])}
+        stored = s.save_corpus(record, corpus.members)
+        s.record_corpus_version(corpus_id, version, current, previous)
+        return {'corpus_id': corpus_id, 'refreshed': True,
+                'membership_mode': mode, 'changed': changed,
+                'corpus_version': version,
+                'previous_fingerprint': previous, 'corpus_fingerprint': current,
+                'member_count': len(corpus.members),
+                'added': len(corpus.members) - len(row.get('members') or []),
+                'removed': len(row.get('members') or []) - len(corpus.members),
+                'warnings': getattr(corpus, 'warnings', []),
+                'message': ('成员有变化，版本已升到 %d。' % version) if changed
+                           else ('成员没有变化，仍是第 %d 版。' % version)}
+
+    @app.get('/api/corpora/{corpus_id}/versions')
+    def corpus_version_history(corpus_id: str):
+        """What changed each time the corpus was refreshed."""
+        row = s.corpus(corpus_id)
+        if row is None:
+            raise HTTPException(404, '研究集合不存在。')
+        return {'corpus_id': corpus_id,
+                'versions': s.corpus_versions(corpus_id),
+                'membership_mode': row.get('membership_mode', 'live'),
+                'corpus_version': row.get('corpus_version', 1)}
 
     @app.delete('/api/corpora/{corpus_id}')
     def delete_corpus(corpus_id: str):

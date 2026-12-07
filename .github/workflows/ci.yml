@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# A new push makes the previous run irrelevant.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.12']
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Tests
+        run: pytest tests -q
+
+  frontend:
+    name: Frontend and privacy checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: JavaScript parses
+        # A syntax error in one script breaks one page and is silent
+        # everywhere else, so it is checked on its own.
+        run: |
+          for file in paper_roulette/static/*.js; do
+            echo "checking $file"
+            node --check "$file"
+          done
+
+      - name: The settings file cannot be committed
+        # config.json holds an API key and this repository is public.
+        run: |
+          if git check-ignore --no-index config.json; then
+            echo "config.json is ignored — good"
+          else
+            echo "config.json is NOT ignored. It holds an API key."
+            exit 1
+          fi
+
+      - name: No real paths in the settings placeholders
+        run: |
+          if grep -nE "[A-Za-z]:\\\\" paper_roulette/settings.py; then
+            echo "A Windows path is used as an example. It may be somebody's real one."
+            exit 1
+          fi
+
+  demo:
+    name: Demo mode starts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Start in demo mode and ask it something
+        # The demo mode is the one a newcomer runs first and the one the
+        # screenshots are taken in, so it gets a smoke test of its own.
+        env:
+          PAPER_ROULETTE_DEMO: '1'
+        run: |
+          python -m uvicorn paper_roulette.app:app --host 127.0.0.1 --port 3291 &
+          for i in $(seq 1 40); do
+            if curl -sf http://127.0.0.1:3291/api/bootstrap > /dev/null; then
+              echo "up after ${i}s"
+              break
+            fi
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:3291/api/bootstrap
+          echo
+          # The demo mode must not need Zotero: this is the mode a
+          # newcomer runs first, and it is the one the screenshots are
+          # taken in.
+          curl -sf "http://127.0.0.1:3291/api/library?limit=5" | head -c 400
+          echo

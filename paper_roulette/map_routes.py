@@ -30,6 +30,11 @@ KEY = re.compile(r"^[A-Z0-9]{8}$")
 CACHE_TTL = 600.0
 WORKER_TIMEOUT = 300
 DEFAULT_K = 8
+
+#: The signature of the most recent Atlas computation. A partition number
+#: means different papers after the parameters change, so a corpus source
+#: naming a partition carries this and is checked against it.
+current_signature = ''
 MAX_K = 32
 
 
@@ -150,6 +155,9 @@ def merge_map(result, papers):
         # the names were computed and then never reached the interface.
         if raw.get("profile"):
             row["profile"] = raw["profile"]
+        # So does the signature of the computation it came from.
+        if raw.get("signature"):
+            row["signature"] = raw["signature"]
         clusters.append(row)
     known = {row["id"] for row in clusters}
     for cluster, titles in sorted(cluster_titles.items()):
@@ -157,7 +165,12 @@ def merge_map(result, papers):
             clusters.append({"id": cluster, "size": len(titles), "sample_titles": _sample_titles(titles)})
     clusters.sort(key=lambda row: (-row["size"], row["id"]))
     points.sort(key=lambda row: row["key"])
-    return {"points": points, "stats": stats, "clusters": clusters, "warnings": stats["warnings"]}
+    # The signature travels with the response: it is what makes a
+    # partition number mean a particular set of papers, and the picker
+    # needs it to name the source it creates.
+    return {"points": points, "stats": stats, "clusters": clusters,
+            "warnings": stats["warnings"],
+            "partition_signature": result.get("partition_signature", "")}
 
 
 def register(app, gateway, store, runner=None, cache_ttl=CACHE_TTL, analyzer=None):
@@ -296,11 +309,24 @@ def register(app, gateway, store, runner=None, cache_ttl=CACHE_TTL, analyzer=Non
             named = sum(1 for profile in profiles.values() if profile)
             stats['cluster_profiles'] = {'named': named, 'total': len(cluster_sizes),
                                          'failed': len(profile_failures)}
+        # The partition signature: what makes "partition 3" mean a
+        # particular set of papers. It travels with the map so that a
+        # partition chosen as a source can be checked against the
+        # computation it came from.
+        partition_signature = hashlib.sha256(
+            ('|'.join([signature, str(int(k)), str(method), str(cluster_mode),
+                       str(int(neighbors))]).encode())).hexdigest()[:16]
         result = {"points": points, "stats": stats,
+                  "partition_signature": partition_signature,
                   "clusters": [{"id": cluster, "size": size,
+                                "signature": partition_signature,
                                 "profile": profiles.get(cluster)}
                                for cluster, size in sorted(cluster_sizes.items())]}
         merged = merge_map(result, gateway.items())
+        # Published so that a corpus source naming a partition can be
+        # checked against the computation the user was looking at.
+        global current_signature
+        current_signature = partition_signature
         with lock:
             cache.update(key=cache_key, value=merged, at=time.monotonic())
         return merged
@@ -330,6 +356,12 @@ def register(app, gateway, store, runner=None, cache_ttl=CACHE_TTL, analyzer=Non
 
         profiles, failures = {}, []
         for cluster_id, rows in buckets.items():
+            if int(cluster_id) < 0:
+                # Noise: papers that were not assigned to a density
+                # cluster. A theme name for them would look as reliable as
+                # any other while the paper list says they are unassigned.
+                # The legend and the list have to agree about that.
+                continue
             member_keys = [keys[index] for index in rows]
             cache_id = cluster_profile.profile_cache_key(
                 corpus_fingerprint, k, method, cluster_mode, cluster_id,

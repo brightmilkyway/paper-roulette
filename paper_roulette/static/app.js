@@ -171,10 +171,13 @@ if(rangeButton)rangeButton.onclick=()=>openCorpusPicker({
   sources:state.rangeSources||[],
   name:state.rangeLabel||'',
   onConfirm:result=>{
+    // The picker always returns a corpus — saved or temporary — so the
+    // range is named by its id. Before, a combination used directly left
+    // `rangeCorpusId` empty and the draw fell back to the whole library.
     state.rangeSources=result.corpus?[{source_type:'corpus',source_id:result.corpus.corpus_id,label:result.corpus.name}]:[];
     state.rangeCorpusId=result.corpus?result.corpus.corpus_id:'';
-    state.rangeLabel=result.corpus?result.corpus.name:('临时组合（'+result.keys.length+' 篇）');
-    state.rangeKeys=result.keys;
+    state.rangeLabel=result.corpus?result.corpus.name:('临时组合（'+(result.keys||[]).length+' 篇）');
+    state.rangeKeys=result.keys||[];
     renderMode();
   },
 });

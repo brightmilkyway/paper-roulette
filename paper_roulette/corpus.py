@@ -196,7 +196,24 @@ def apply_operations(members: dict, operations: list) -> dict:
                             existing.provenance.append(source)
         elif kind == 'intersect':
             keep = set(current) & set(incoming)
-            current = {work_id: current[work_id] for work_id in keep}
+            # A member in both sets keeps both routes. Dropping the
+            # incoming provenance here would undo what deduplication is
+            # for: the record of how the user found the paper.
+            merged: dict = {}
+            for work_id in keep:
+                member = current[work_id]
+                other = incoming.get(work_id)
+                if other is not None:
+                    for source in other.provenance:
+                        if source not in member.provenance:
+                            member.provenance.append(source)
+                    for name, available in other.availability.items():
+                        member.availability[name] = (
+                            member.availability.get(name, False) or available)
+                    if not member.title and other.title:
+                        member.title = other.title
+                merged[work_id] = member
+            current = merged
         elif kind == 'difference':
             for work_id in incoming:
                 current.pop(work_id, None)
@@ -236,15 +253,16 @@ def summarize(members: dict, sources: list = None) -> dict:
             entry = by_source.setdefault(source.get('label') or source.get('source_type', '?'),
                                         {'members': 0, 'unique': 0})
             entry['members'] += 1
-    # A source's unique contribution: members it alone brought in.
-    seen: dict = {}
+    # A source's unique contribution: the papers that reached the corpus
+    # only through it. Counting the papers it appears in would give the
+    # same number as `members`, and say nothing about what it brought.
     for work_id, member in members.items():
-        labels = [s.get('label') or s.get('source_type', '?') for s in member.provenance]
-        for label in set(labels):
-            seen[label] = seen.get(label, 0) + 1
-    for label, count in seen.items():
-        entry = by_source.setdefault(label, {'members': 0, 'unique': 0})
-        entry['unique'] = count
+        labels = set(s.get('label') or s.get('source_type', '?')
+                     for s in member.provenance)
+        for label in labels:
+            entry = by_source.setdefault(label, {'members': 0, 'unique': 0})
+            if len(labels) == 1:
+                entry['unique'] += 1
     availability: dict = {}
     for member in members.values():
         for name, available in member.availability.items():

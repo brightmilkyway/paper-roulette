@@ -32,6 +32,28 @@ function clusterColor(id) { return PALETTE[((id % PALETTE.length) + PALETTE.leng
 // -1 is not a partition: it is everything the density clustering declined to
 // group. Calling it "分区 0" would read as a topic that happens to be huge.
 function clusterLabel(id) { return id < 0 ? '未归类（噪声）' : `分区 ${id + 1}`; }
+// One name for a partition, everywhere.
+//
+// The legend showed the AI's theme name while the paper list and the
+// detail panel showed 「分区 1」 — the same partition under two names, so
+// a reader could not tell they were the same thing.
+function clusterName(id) {
+  if (id < 0) return '未归类（噪声）';
+  const cluster = (state.clusters || []).find(c => Number(c.id) === Number(id));
+  const profile = cluster && cluster.profile;
+  if (profile && profile.topic_label) return profile.topic_label;
+  return clusterLabel(id);
+}
+// The partition and the theme name together, where both are wanted.
+function clusterFullName(id) {
+  if (id < 0) return '未归类（噪声）';
+  const cluster = (state.clusters || []).find(c => Number(c.id) === Number(id));
+  const profile = cluster && cluster.profile;
+  if (profile && profile.topic_label) {
+    return `分区 ${id + 1} · ${profile.topic_label}`;
+  }
+  return clusterLabel(id);
+}
 
 function hashColor(text) {
   let hash = 0;
@@ -238,7 +260,7 @@ function fillFilters() {
   const years = [...new Set(state.points.map((p) => p.year).filter((y) => Number.isFinite(y)))].sort((a, b) => b - a);
   $('#filter-year').innerHTML = '<option value="">全部年份</option>' + years.map((y) => `<option value="${y}">${y}</option>`).join('');
   $('#filter-cluster').innerHTML = '<option value="">全部分区</option>' +
-    state.clusters.map((c) => `<option value="${c.id}">${clusterLabel(c.id)}</option>`).join('');
+    state.clusters.map((c) => `<option value="${c.id}">${clusterFullName(c.id)}</option>`).join('');
 }
 
 function show(value) {
@@ -308,8 +330,19 @@ function renderQuality() {
   if (axisX) axisX.textContent = method === 'pca' ? 'PC 1 →' : `${axisTag} 维度 1 →`;
   if (axisY) axisY.textContent = method === 'pca' ? 'PC 2 →' : `${axisTag} 维度 2 →`;
   $('#timing').textContent = Number.isFinite(stats.seconds) ? `投影耗时 ${stats.seconds}s · 种子 ${stats.seed}` : '';
+  // The warnings go into the diagnostics panel rather than into the
+  // global notice. They describe the projection, not a mistake the reader
+  // made, and a red banner above the map says the wrong thing.
   const warnings = state.warnings || [];
-  notice(warnings.length ? warnings.join(' ') : '');
+  const holder = document.getElementById('quality-warnings');
+  if (holder) {
+    holder.innerHTML = warnings.length
+      ? '<ul class="quality-warnings">'
+        + warnings.map(w => `<li>${esc(w)}</li>`).join('') + '</ul>'
+      : '';
+  }
+  const panel = document.getElementById('quality-panel');
+  if (panel && warnings.length) panel.open = true;
 }
 
 function legendColors() {
@@ -345,6 +378,8 @@ function legendColors() {
       sample: profile.summary || (cluster.sample_titles || []).join(' · '),
       keywords: profile.keywords || [],
       coherence: typeof profile.coherence === 'number' ? profile.coherence : null,
+      uncertainty: profile.uncertainty || '',
+      evidence_level: profile.evidence_level || '',
       edited: !!profile.edited_by_user,
       clusterId: cluster.id,
     };
@@ -360,7 +395,9 @@ function renderLegend() {
       ${row.size !== '' ? `<span class="size">${row.size} 篇</span>` : ''}
       <span class="sample">${esc(row.sample)}</span>
       ${row.keywords && row.keywords.length ? `<span class="keywords">${row.keywords.map((word) => `<span class="keyword">${esc(word)}</span>`).join('')}</span>` : ''}
-      ${row.coherence !== null && row.coherence !== undefined ? `<span class="coherence" title="分区内部一致性，0 到 1">一致性 ${row.coherence.toFixed(2)}</span>` : ''}
+      ${row.coherence !== null && row.coherence !== undefined ? `<span class="coherence" title="这是模型对分区内部一致性的估计，不是由数据算出的聚类质量指标">AI 估计的一致性 ${row.coherence.toFixed(2)}</span>` : ''}
+      ${row.uncertainty ? `<span class="coherence" title="模型对这个命名的把握程度">把握：${esc(row.uncertainty)}</span>` : ''}
+      ${row.evidence_level ? `<span class="coherence" title="这个命名所依据的证据强度">证据：${esc(row.evidence_level)}</span>` : ''}
     </div>`).join('') || '<p class="muted">没有可显示的分区。</p>';
 }
 
@@ -460,7 +497,7 @@ function rowHtml(row) {
   const point = row.point || state.lookup.get(row.key);
   const selected = state.selected && state.selected.key === row.key;
   const color = point ? colorOf(point) : '#ffffff';
-  const word = point ? clusterLabel(point.cluster) : '无向量';
+  const word = point ? clusterFullName(point.cluster) : '无向量';
   return `<button class="row${selected ? ' selected' : ''}" data-key="${esc(row.key)}" role="listitem" title="${esc(row.title)}">
     <span class="cell-title"><span class="swatch" style="background:${color}"></span><span><span>${esc(row.title || '（无标题）')}</span><small>${esc((row.authors || []).slice(0, 2).join(' / ') || row.journal || '')}</small></span></span>
     <span class="cell-year">${esc(row.year ?? '—')}</span>
@@ -511,7 +548,7 @@ function renderDetail() {
       <dt>年份</dt><dd>${esc(point.year ?? '未提供')}</dd>
       <dt>来源</dt><dd>${esc(point.journal || '—')}</dd>
       <dt>作者</dt><dd>${esc((point.authors || []).join(' / ') || '未提供')}</dd>
-      <dt>分区</dt><dd>${clusterLabel(point.cluster)} · 与全库平均方向余弦距离 ${Number.isFinite(point.centroidDistance) ? point.centroidDistance.toFixed(3) : '—'}</dd>
+      <dt>分区</dt><dd>${clusterFullName(point.cluster)} · 与全库平均方向余弦距离 ${Number.isFinite(point.centroidDistance) ? point.centroidDistance.toFixed(3) : '—'}</dd>
       <dt>Zotero</dt><dd>${esc(point.key)}</dd>
     </dl>
     <div class="d-actions">

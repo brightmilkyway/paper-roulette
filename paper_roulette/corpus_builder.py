@@ -88,9 +88,9 @@ class CorpusBuilder:
                 continue
             if item_types and member.availability.get('item_type') not in item_types:
                 continue
-            if journal and journal not in member.title.casefold():
+            if journal and journal not in _venue_of(member).casefold():
                 continue
-            if query and query not in member.title.casefold():
+            if query and not _matches_query(member, query):
                 continue
             if wants_abstract and not member.availability.get('abstract'):
                 continue
@@ -156,6 +156,33 @@ class CorpusBuilder:
         }
 
 
+def _venue_of(member) -> str:
+    """The publication venue of a member.
+
+    Kept in `availability` as the venue's name, not just as a yes/no, so
+    that filtering by journal means something. A filter that matches the
+    title against a journal name finds papers whose title happens to
+    contain it, which is not what anyone asked for.
+    """
+    return str(member.availability.get('journal_name') or '')
+
+
+def _matches_query(member, query: str) -> bool:
+    """Whether a member matches a free-text query.
+
+    The title, the venue, the authors and the abstract are all reasonable
+    places to look; the title alone was too narrow, and a query that finds
+    nothing looks like a broken filter rather than an absent match.
+    """
+    haystacks = [member.title or '', _venue_of(member)]
+    # `abstract` is a yes/no flag; the text is under `abstract_text`.
+    for name in ('authors', 'abstract_text'):
+        value = member.availability.get(name)
+        if value:
+            haystacks.append(str(value))
+    return any(query in text.casefold() for text in haystacks)
+
+
 def enrich_availability(members, papers_by_key, vectors=None):
     """Fill in what each member has, from the bibliographic records.
 
@@ -173,6 +200,12 @@ def enrich_availability(members, papers_by_key, vectors=None):
         availability['metadata'] = bool(paper.get('title'))
         availability['abstract'] = bool((paper.get('abstract') or '').strip())
         availability['journal'] = bool((paper.get('journal') or '').strip())
+        # The name too, not only whether there is one: a filter by journal
+        # has nothing to match on otherwise.
+        availability['journal_name'] = str(paper.get('journal') or '')
+        availability['authors'] = ' '.join(paper.get('authors') or [])
+        availability['abstract'] = bool((paper.get('abstract') or '').strip())
+        availability['abstract_text'] = str(paper.get('abstract') or '')
         availability['tags'] = bool(paper.get('tags'))
     if vectors is not None:
         for member in members.values():

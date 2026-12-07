@@ -191,9 +191,14 @@ function renderPickerPane(tab) {
       corpusPicker.host.querySelectorAll('[data-add-cluster]').forEach(button => button.onclick = () => {
         const row = rows.find(r => r.id === button.dataset.addCluster);
         if (!row) return;
+        // The number alone is not an identity: the same number means a
+        // different set of papers after the map's parameters change. The
+        // signature says which computation this partition came from, and
+        // the server checks it.
+        const sourceId = row.signature ? `${row.id}@${row.signature}` : String(row.id);
         addPickerSource({
           source_type: 'atlas_cluster',
-          source_id: row.id,
+          source_id: sourceId,
           label: row.name,
         });
       });
@@ -231,9 +236,22 @@ async function loadPickerClusters() {
       if (!buckets.has(point.cluster)) buckets.set(point.cluster, []);
       buckets.get(point.cluster).push(point.key);
     });
+    // The map names its partitions, so the picker uses the same names
+    // rather than showing a number the user has to match up themselves.
+    const profiles = new Map((payload.clusters || []).map(row => [String(row.id), row.profile]));
+    const signature = payload.partition_signature || '';
     return [...buckets.entries()]
       .sort((a, b) => b[1].length - a[1].length)
-      .map(([id, keys]) => ({ id: String(id), name: `分区 ${id + 1}`, size: keys.length }));
+      .map(([id, keys]) => {
+        const profile = profiles.get(String(id));
+        const label = (profile && (profile.topic_label || profile.summary)) || '';
+        return {
+          id: String(id),
+          signature,
+          name: label ? `分区 ${id + 1} · ${label}` : `分区 ${id + 1}`,
+          size: keys.length,
+        };
+      });
   } catch (error) {
     return [];
   }
@@ -276,12 +294,10 @@ function addPickerSource(source) {
 }
 
 function removePickerSource(index) {
+  // One removal removes one source. The splice already took the intended
+  // one out; shifting again removed a second one, so removing the first of
+  // three sources left one rather than two.
   corpusPicker.sources.splice(index, 1);
-  // The operations name sources by key; the first one is the base and
-  // cannot be removed while others remain.
-  if (index === 0 && corpusPicker.sources.length) {
-    corpusPicker.sources.shift();
-  }
   const keys = new Set(corpusPicker.sources.map(s => `${s.source_type}:${s.source_id}`));
   corpusPicker.operations = corpusPicker.operations.filter(op => keys.has(op.target));
   if (corpusPicker.sources.length > 1 && !corpusPicker.operations.length) {
@@ -349,22 +365,40 @@ function availabilityLabel(name) {
   })[name] || name;
 }
 
-async function confirmCorpusPicker(save) {
-  const name = corpusPicker.host.querySelector('#picker-name').value.trim();
+function pickerPayload() {
   const sources = corpusPicker.sources.slice();
+  const operations = corpusPicker.operations.slice();
+  // The hand-picked papers are a source like any other, and they need the
+  // same set operation to join the others. Pushing them in at the last
+  // moment with no operation meant they could fall out of the result.
   if (corpusPicker.manualKeys.size) {
     sources.push({ source_type: 'manual', source_id: '', label: '手动选择' });
+    const base = sources.length > 1 ? sources[0] : null;
+    if (base) {
+      const baseKey = `${base.source_type}:${base.source_id}`;
+      const manualKey = 'manual:';
+      const joined = operations.some(op => op.target === manualKey);
+      if (!joined) operations.push({ op: 'union', target: manualKey });
+      if (!operations.some(op => op.target === baseKey) && operations.length > 1) {
+        operations.unshift({ op: 'union', target: baseKey });
+      }
+    }
   }
-  if (!sources.length) {
-    corpusPicker.host.querySelector('#picker-preview').innerHTML = '<p class="picker-warning">还没有选择材料。</p>';
-    return;
-  }
-  const payload = {
+  return {
     sources,
-    operations: corpusPicker.operations,
+    operations,
     filters: corpusPicker.filters,
     manual_keys: [...corpusPicker.manualKeys],
   };
+}
+
+async function confirmCorpusPicker(save) {
+  const name = corpusPicker.host.querySelector('#picker-name').value.trim();
+  const payload = pickerPayload();
+  if (!payload.sources.length) {
+    corpusPicker.host.querySelector('#picker-preview').innerHTML = '<p class="picker-warning">还没有选择材料。</p>';
+    return;
+  }
   if (save) {
     if (!name) {
       corpusPicker.host.querySelector('#picker-name').focus();
@@ -379,10 +413,16 @@ async function confirmCorpusPicker(save) {
     notice(`已保存「${created.name}」，${created.member_count} 篇。`);
     return;
   }
-  const preview = await api('/corpora/preview', payload);
-  const keys = (preview.members || []).map(member => member.zotero_key).filter(Boolean);
+  // Using it without saving it still needs the whole material, and the
+  // preview list is capped for display. So it is saved server-side as an
+  // unnamed corpus and referred to by its id; the truncated list is never
+  // the thing that gets used.
+  const created = await api('/corpora', { ...payload, name: name || '临时材料组合', membership_mode: 'snapshot' });
   closeCorpusPicker();
-  if (corpusPicker.onConfirm) corpusPicker.onConfirm({ corpus: null, keys, preview });
+  if (corpusPicker.onConfirm) {
+    corpusPicker.onConfirm({ corpus: created, keys: created.members.map(m => m.zotero_key) });
+  }
+  notice(`已备好 ${created.member_count} 篇材料。`);
 }
 
 /* The only thing that crosses into the application. */
