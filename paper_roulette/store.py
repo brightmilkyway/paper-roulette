@@ -38,6 +38,7 @@ class Store:
             CREATE TABLE IF NOT EXISTS corpora(id TEXT PRIMARY KEY, name TEXT, description TEXT, membership_mode TEXT,
                                                sources TEXT, filters TEXT, operations TEXT,
                                                corpus_version INTEGER, corpus_fingerprint TEXT,
+                                               warnings TEXT, complete INTEGER,
                                                manual_keys TEXT,
                                                created TEXT, updated TEXT);
             CREATE TABLE IF NOT EXISTS corpus_items(corpus_id TEXT, work_id TEXT, zotero_key TEXT, doi TEXT,
@@ -47,7 +48,9 @@ class Store:
             db.execute("UPDATE jobs SET status='interrupted',error='应用已重启，请重新运行任务。' WHERE status IN ('queued','running')")
             # Older databases have no snapshot column. Adding one is safe:
             # the old rows keep working, they just have no snapshot.
-            for table, column, definition in (('corpus_items', 'aliases', 'TEXT'),
+            for table, column, definition in (('corpora', 'warnings', 'TEXT'),
+                                              ('corpora', 'complete', 'INTEGER'),
+                                              ('corpus_items', 'aliases', 'TEXT'),
                                               ('bridges', 'session_id', 'TEXT'),
                                               ('bridge_suggestions', 'status_source', 'TEXT'),
                                               ('bridge_suggestions', 'status_note', 'TEXT'),
@@ -330,19 +333,24 @@ class Store:
                json.dumps(data.get('operations') or [], ensure_ascii=False),
                int(data.get('corpus_version') or 1),
                str(data.get('corpus_fingerprint') or ''),
-               json.dumps(data.get('manual_keys') or [], ensure_ascii=False))
+               json.dumps(data.get('manual_keys') or [], ensure_ascii=False),
+               # What the sources could not see, and whether they saw
+               # everything. A collection keeps the warning it was built
+               # with.
+               json.dumps(data.get('warnings') or [], ensure_ascii=False),
+               1 if data.get('complete', True) else 0)
         #: Named, so that adding a column later does not break the insert.
         #: `created` and `updated` are set by this method and are not part
         #: of the row above, so they are added here.
         columns = ('id', 'name', 'description', 'membership_mode', 'sources', 'filters',
                    'operations', 'corpus_version', 'corpus_fingerprint', 'manual_keys',
-                   'created', 'updated')
+                   'warnings', 'complete', 'created', 'updated')
         with self.db() as db:
             existing = db.execute('SELECT id FROM corpora WHERE id=?', (corpus_id,)).fetchone()
             if existing:
                 db.execute('UPDATE corpora SET name=?,description=?,membership_mode=?,sources=?,filters=?,'
                            'operations=?,corpus_version=?,corpus_fingerprint=?,manual_keys=?,'
-                           'updated=? WHERE id=?',
+                           'warnings=?,complete=?,updated=? WHERE id=?',
                            row[1:] + (now(), corpus_id))
                 if members is not None:
                     db.execute('DELETE FROM corpus_items WHERE corpus_id=?', (corpus_id,))
@@ -379,11 +387,12 @@ class Store:
                 except (ValueError, TypeError):
                     member['aliases'] = []
         data = dict(row)
-        for field in ('sources', 'filters', 'operations', 'manual_keys'):
+        for field in ('sources', 'filters', 'operations', 'manual_keys', 'warnings'):
             try:
                 data[field] = json.loads(data.get(field) or ('[]' if field != 'filters' else '{}'))
             except (ValueError, TypeError):
                 data[field] = [] if field != 'filters' else {}
+        data['complete'] = bool(data.get('complete', 1))
         # Each field has its own default, and the conditional belongs
         # outside the `or`: `a or '[]' if x else '{}'` parses as
         # `(a or '[]') if x else '{}'`, which made availability always come

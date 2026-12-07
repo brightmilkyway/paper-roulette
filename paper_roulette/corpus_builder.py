@@ -138,10 +138,12 @@ class CorpusBuilder:
             filters=dict(filters or {}),
             operations=list(operations or []),
             corpus_fingerprint=fingerprint(members.keys()),
+            # What the sources could not see, and whether they saw
+            # everything. The collection keeps both.
+            warnings=warnings + list(notes),
+            complete=complete,
         )
         corpus.members = [self._record(member) for member in members.values()]
-        corpus.warnings = warnings + list(notes)
-        corpus.complete = complete
         return corpus
 
     @staticmethod

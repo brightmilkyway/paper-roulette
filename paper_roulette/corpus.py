@@ -157,6 +157,12 @@ class Corpus:
     operations: list = field(default_factory=list)
     corpus_version: int = 1
     corpus_fingerprint: str = ''
+    #: What the sources could not see. A collection built from a source
+    #: that could only reach part of the library says so here, and keeps
+    #: saying so.
+    warnings: list = field(default_factory=list)
+    #: Whether every source resolved completely.
+    complete: bool = True
     created_at: str = ''
     updated_at: str = ''
 
@@ -173,6 +179,7 @@ class Corpus:
             'sources': [s.to_json() if isinstance(s, SourceRef) else s for s in self.sources],
             'filters': self.filters, 'operations': self.operations,
             'corpus_version': self.corpus_version, 'corpus_fingerprint': self.corpus_fingerprint,
+            'warnings': list(self.warnings), 'complete': self.complete,
             'created_at': self.created_at, 'updated_at': self.updated_at,
         }
 

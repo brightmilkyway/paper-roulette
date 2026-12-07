@@ -683,7 +683,9 @@ def create_app(gateway=None, analyzer=None, store=None):
                   'corpus_fingerprint': corpus.corpus_fingerprint,
                   # The keys the hand-picked papers were chosen from. A
                   # corpus is its rules, so the rules have to be kept.
-                  'manual_keys': list(body.get('manual_keys') or [])}
+                  'manual_keys': list(body.get('manual_keys') or []),
+                  # What the sources could not see, and whether they saw everything.
+                  'warnings': list(corpus.warnings), 'complete': bool(corpus.complete)}
         stored = s.save_corpus(record, corpus.members)
         stored['corpus_id'] = stored.pop('id', corpus.corpus_id)
         stored['warnings'] = getattr(corpus, 'warnings', [])
@@ -733,7 +735,12 @@ def create_app(gateway=None, analyzer=None, store=None):
             'corpus_version': int(row.get('corpus_version') or 1),
             'corpus_fingerprint': row.get('corpus_fingerprint') or '',
             'manual_keys': body.get('manual_keys') if 'manual_keys' in body else row.get('manual_keys') or [],
-        }
+
+            # Editing the rules does not change what the sources could
+            # see; that is settled when the collection is built or
+            # refreshed.
+            'warnings': row.get('warnings') or [],
+            'complete': bool(row.get('complete', True)),        }
         if not str(record['name']).strip():
             raise HTTPException(422, '研究集合需要名字。')
         # The members stay as they are: the rules changed, and a refresh
@@ -766,6 +773,8 @@ def create_app(gateway=None, analyzer=None, store=None):
             'operations': row.get('operations') or [],
             'manual_keys': row.get('manual_keys') or [],
             'member_count': len(members),
+            'warnings': list(row.get('warnings') or []),
+            'complete': bool(row.get('complete', True)),
             'by_source': summary['by_source'],
             'availability': summary['availability'],
             'multi_source': summary['multi_source'],
@@ -820,7 +829,10 @@ def create_app(gateway=None, analyzer=None, store=None):
                   'sources': [s.to_json() for s in corpus.sources], 'filters': corpus.filters,
                   'operations': corpus.operations, 'corpus_version': version,
                   'corpus_fingerprint': current,
-                  'manual_keys': list(row.get('manual_keys') or [])}
+                  'manual_keys': list(row.get('manual_keys') or []),
+                  # A refresh is when the sources resolve again, so it is when
+                  # their completeness is settled again.
+                  'warnings': list(corpus.warnings), 'complete': bool(corpus.complete)}
         stored = s.save_corpus(record, corpus.members)
         s.record_corpus_version(corpus_id, version, current, previous)
         return {'corpus_id': corpus_id, 'refreshed': True,

@@ -170,6 +170,7 @@ class SourceRegistry:
             # refusing — but the answer is narrower, and it has to say so
             # rather than look like the whole subtree.
             expanded = False
+        collection_warnings = [] if expanded else ['读不到合集树，只匹配了指定的合集，未含其子合集。']
         provenance = {'source_type': 'zotero_collection', 'source_id': source.source_id,
                       'label': source.label or 'Zotero 合集'}
         members = {}
@@ -179,9 +180,8 @@ class SourceRegistry:
                 member = _member(paper, provenance)
                 if member.work_id:
                     members[member.work_id] = member
-        return ResolvedSource(
-            members, label=provenance['label'],
-            warnings=[] if expanded else ['读不到合集树，只匹配了指定的合集，未含其子合集。'])
+        return ResolvedSource(members, label=provenance['label'],
+                              warnings=collection_warnings, complete=expanded)
 
     def _atlas_cluster(self, source, keys_hint):
         """A partition of the semantic map.
@@ -267,11 +267,17 @@ class SourceRegistry:
             if member.work_id:
                 members[member.work_id] = member
         warnings = []
+        complete = True
         if without_venue:
+            # The venue name is what this source matches on, so a paper
+            # without one is outside its reach. That is a limit on what
+            # the filter can see, and the collection has to say so.
             warnings.append('%d 篇没有刊名，未参与刊物筛选。' % without_venue)
+            complete = False
         if len(members) <= 5:
             warnings.append('该刊物只有 %d 篇。' % len(members))
-        return ResolvedSource(members, warnings=warnings, label=provenance['label'])
+        return ResolvedSource(members, warnings=warnings, complete=complete,
+                              label=provenance['label'])
 
     def _manual(self, source, keys_hint):
         """Papers the user picked by hand."""
@@ -316,21 +322,57 @@ class SourceRegistry:
         return ResolvedSource(members, label=provenance['label'])
 
     def _history(self, source, keys_hint):
-        """A previous draw or visit, used as a source."""
+        """A previous draw or visit, used as a source.
+
+        The records can be named: the source's id is a list of record ids,
+        and a kind is still accepted — "the draws", "the visits". A record
+        that was asked for and cannot be used is reported, because a
+        collection built from it should say that it holds fewer papers
+        than were asked for.
+        """
         if self.store is None:
             raise SourceError('没有可用的存储。', 'no_store')
         papers = {p['key']: p for p in self.gateway.items()}
-        provenance = {'source_type': 'history', 'source_id': source.source_id,
+        requested = source.source_id or 'draw'
+        provenance = {'source_type': 'history', 'source_id': requested,
                       'label': source.label or '抽取记录'}
         members = {}
-        for row in self.store.history(limit=200):
-            if row.get('kind') != (source.source_id or 'draw'):
+        warnings = []
+        rows = self.store.history(limit=500)
+        # A list of record ids, or a kind.
+        wanted_ids = set()
+        kind = None
+        for part in str(requested).split(','):
+            part = part.strip()
+            if not part:
+                continue
+            if part.isdigit():
+                wanted_ids.add(part)
+            else:
+                kind = part
+        seen = []
+        for row in rows:
+            record_id = str(row.get('id') or '')
+            if wanted_ids:
+                if record_id not in wanted_ids:
+                    continue
+            elif kind and row.get('kind') != kind:
                 continue
             key = str(row.get('paper_key') or '')
             paper = papers.get(key)
             if paper is None:
+                warnings.append('记录 %s 的文献已不在文库里，未纳入。' % (record_id or '?'))
                 continue
             member = _member(paper, provenance)
             if member.work_id:
                 members[member.work_id] = member
-        return ResolvedSource(members, label=provenance['label'])
+                seen.append(record_id)
+        missing = wanted_ids - set(seen)
+        for record_id in sorted(missing):
+            warnings.append('找不到记录 %s。' % record_id)
+        if wanted_ids and missing:
+            # Some of the records asked for are not there, so the answer is
+            # not the whole of what was asked for.
+            return ResolvedSource(members, warnings=warnings, complete=False,
+                                  label=provenance['label'])
+        return ResolvedSource(members, warnings=warnings, label=provenance['label'])
