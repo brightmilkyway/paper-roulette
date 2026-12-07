@@ -20,7 +20,26 @@ async function loadLibrary(refresh=false){const [lib,cols]=await Promise.all([ap
 function changePage(page){state.page=page;$$('nav a').forEach(a=>a.classList.toggle('active',a.dataset.page===page));const names={discovery:'发现',explorer:'论文探索',batch:'批量速刷',discoveries:'我的发现',journals:'期刊动态',bridges:'跨界假设',settings:'设置',corpora:'研究集合'};$('#breadcrumb').textContent='探索空间 / '+(names[page]||'发现');}
 function hashQuery(){const raw=(location.hash||'').slice(1);const q=raw.split('?')[1]||'';return new URLSearchParams(q);}
 function setHashQuery(params){const raw=(location.hash||'#discovery').slice(1).split('?')[0];const query=params.toString();const next='#'+raw+(query?'?'+query:'');if(location.hash!==next)history.replaceState(null,'',next);}
-async function route(){const page=(location.hash||'#discovery').slice(1).split('/')[0].split('?')[0];changePage(page);notice('');if(page==='explorer')return renderExplorer();if(page==='batch')return renderBatch();if(page==='discoveries')return renderDiscoveries();if(page==='bridges')return renderBridges();if(page==='journals')return renderJournals();if(page==='settings')return renderSettings();if(page==='corpora')return renderCorpusStudio();return renderDiscovery()}
+async function renderPage(page){
+  if(page==='explorer')return renderExplorer();
+  if(page==='batch')return renderBatch();
+  if(page==='discoveries')return renderDiscoveries();
+  if(page==='bridges')return renderBridges();
+  if(page==='journals')return renderJournals();
+  if(page==='settings')return renderSettings();
+  if(page==='corpora')return renderCorpusStudio();
+  return renderDiscovery();
+}
+// `app-ready` counts finished renders. A test waits for it to change rather
+// than for an element, which would be the element it is about to assert on.
+// `app-page` names the page, so a test can wait for the right one.
+async function route(){
+  const page=(location.hash||'#discovery').slice(1).split('/')[0].split('?')[0];
+  changePage(page);notice('');
+  document.documentElement.dataset.appPage=page;
+  await renderPage(page);
+  document.documentElement.dataset.appReady=String((Number(document.documentElement.dataset.appReady)||0)+1);
+}
 async function renderSettings(){
   const data=await api('/settings');
   const sourceName={env:'环境变量',settings:'本页设置',default:'默认值'};
@@ -99,6 +118,7 @@ async function renderCorpusStudio(){
         <button id="studio-compare" class="secondary">与另一个集合比较</button>
         <button id="studio-delete" class="link-button">删除</button>
       </div>
+      <div class="studio-edit-host"></div>
       <div class="studio-grid">
         <div><h3>来源贡献</h3><table class="matrix-table"><thead><tr><th>来源</th><th>成员</th><th>独有</th></tr></thead><tbody>${sourceRows||'<tr><td colspan="3">没有来源记录。</td></tr>'}</tbody></table></div>
         <div><h3>材料完整度</h3><table class="matrix-table"><thead><tr><th>能力</th><th>有</th><th>没有</th><th>未知</th></tr></thead><tbody>${capRows||'<tr><td colspan="4">没有记录。</td></tr>'}</tbody></table></div>
@@ -113,13 +133,26 @@ async function renderCorpusStudio(){
     };
     detail.querySelector('#studio-refresh').onclick=action(refresh);
     detail.querySelector('#studio-edit').onclick=action(async()=>{
-      const name=prompt('名字',d.name);
-      if(name===null)return;
-      const description=prompt('说明',d.description||'');
-      if(description===null)return;
-      const saved=await api('/corpora/'+id,{name:name.trim(),description:description.trim()},'PATCH');
-      notice(saved.note||'已保存。');
-      await reload();
+      // An inline form rather than two native dialogs: the values are
+      // shown together, and the description is one field away instead of
+      // one dialog away.
+      const host=detail.querySelector('.studio-edit-host');
+      if(!host)return;
+      host.innerHTML=`<div class="studio-edit-form">
+          <label class="field">名字<input id="studio-name" type="text" value="${esc(d.name)}"></label>
+          <label class="field">说明<input id="studio-description" type="text" value="${esc(d.description||'')}"></label>
+          <div class="actions"><button id="studio-save" class="primary">保存</button>
+          <button id="studio-cancel" class="link-button">取消</button></div>
+        </div>`;
+      host.querySelector('#studio-name').focus();
+      host.querySelector('#studio-cancel').onclick=()=>{host.innerHTML='';};
+      host.querySelector('#studio-save').onclick=action(async()=>{
+        const name=host.querySelector('#studio-name').value.trim();
+        const description=host.querySelector('#studio-description').value.trim();
+        const saved=await api('/corpora/'+id,{name,description},'PATCH');
+        notice(saved.note||'已保存。');
+        await reload();
+      });
     });
     detail.querySelector('#studio-delete').onclick=action(async()=>{
       if(!confirm('删除这个研究集合？文献本身不受影响。'))return;
@@ -149,10 +182,15 @@ const CAPABILITY_NAMES = {metadata:'题录',abstract:'摘要',vector:'向量',fu
 // matters and the second is not shown again.
 const CAPABILITY_HIDDEN = ['journal_name','abstract_text'];
 function capabilityLabel(name){return CAPABILITY_NAMES[name]||name;}
-async function renderDiscovery(){$('#content').replaceChildren($('#discovery-template').content.cloneNode(true));$('#today').textContent=new Intl.DateTimeFormat('zh-CN',{month:'long',day:'numeric',weekday:'long'}).format(new Date());$('#library-total').textContent=state.papers.length;$$('[data-entrance]').forEach(b=>b.onclick=()=>{state.entrance=b.dataset.entrance;$$('[data-entrance]').forEach(x=>x.classList.toggle('active',x===b));renderMode();rememberEntrance()});restoreEntrance();renderMode();$('#draw').onclick=action(drawPaper);const discoveries=await api('/discoveries');
+async function renderDiscovery(){$('#content').replaceChildren($('#discovery-template').content.cloneNode(true));$('#today').textContent=new Intl.DateTimeFormat('zh-CN',{month:'long',day:'numeric',weekday:'long'}).format(new Date());$('#library-total').textContent=state.papers.length;$$('[data-entrance]').forEach(b=>b.onclick=()=>{state.entrance=b.dataset.entrance;$$('[data-entrance]').forEach(x=>x.classList.toggle('active',x===b));renderMode();rememberEntrance()});restoreEntrance();
+// The history is read before the panel is rendered: the paper entrance
+// opens on the last paper drawn, and it cannot know that until the history
+// has arrived. Rendering first meant the default seed was empty.
+const discoveries=await api('/discoveries');
 // One recent encounter, not three: the home page is for starting, and the
 // record of what happened belongs in My Discoveries.
-const keys=[...new Set(discoveries.history.filter(h=>h.kind==='draw').map(h=>h.paper_key))].slice(0,1);const papers=keys.map(k=>state.papers.find(p=>p.key===k)).filter(Boolean);$('#recent-papers').innerHTML=papers.length?papers.map(card).join(''):empty('还没有偶遇记录。抽一篇论文，让探索开始。');bindCards($('#recent-papers'));}
+const keys=[...new Set(discoveries.history.filter(h=>h.kind==='draw').map(h=>h.paper_key))];// The recent draws are kept, because the paper entrance opens on the last one: "from a paper I have" means the one from five minutes ago.
+state.recentKeys=keys.slice(0,5);renderMode();$('#draw').onclick=action(drawPaper);const papers=keys.slice(0,1).map(k=>state.papers.find(p=>p.key===k)).filter(Boolean);$('#recent-papers').innerHTML=papers.length?papers.map(card).join(''):empty('还没有偶遇记录。抽一篇论文，让探索开始。');bindCards($('#recent-papers'));}
 async function loadIndexInfo(){const info=$('#index-info');if(!info)return;try{const s=await api('/index/status');if(!s.available){info.textContent='索引状态不可用：'+(s.error||'未知原因');return}const parts=[(s.documents||'?')+' 个文本块','模型 '+(s.model||'?')];if(s.last_update)parts.push('上次更新 '+String(s.last_update).slice(0,19).replace('T',' '));if(s.running)parts.push('有更新正在进行');info.innerHTML=esc(parts.join(' · '))+'<br><span class="coverage">新入库的文献需更新索引后才能被语义检索召回；更新只处理新增与变更的条目。</span>'}catch(e){info.textContent='读取索引状态失败：'+e.message}}
 function bindIndexCard(){loadIndexInfo();const run=async force=>{if(!confirm(force?'整库重建会重新嵌入全部条目，非常慢（可能 20 分钟以上）并消耗嵌入额度。确定继续？':'将更新语义索引（只处理新增与变更的条目）。确定继续？'))return;const r=await api('/index/update',{confirm:true,force});notice('索引更新已开始，进度显示在卡片里。');watchJob(r.job_id,'#index-info','#index-info')};const u=$('#index-update'),b=$('#index-rebuild');if(u)u.onclick=action(()=>run(false));if(b)b.onclick=action(()=>run(true))}
 function typePicker(rows, selected){
@@ -333,7 +371,7 @@ function renderMode() {
       </select></label>
       <label class="field small">随机窗口<input id="draw-tail" type="number" value="${state.tail}" min="1" max="100"></label>
     </div>`;
-    fields += `<div class="fields-row" id="idea-range-fields"${state.ideaDirection === 'range' ? '' : ' hidden'}>
+    fields += `<div class="fields-row${state.ideaDirection === 'range' ? '' : ' is-hidden'}" id="idea-range-fields">
       <label class="field small">最小余弦距离<input id="distance-min" type="number" value="${state.distanceMin}" min="0" max="2" step=".05"></label>
       <label class="field small">最大余弦距离<input id="distance-max" type="number" value="${state.distanceMax}" min="0" max="2" step=".05"></label>
     </div>`;
@@ -351,7 +389,7 @@ function renderMode() {
       </select></label>
       <label class="field small">随机窗口<input id="draw-tail" type="number" value="${state.tail}" min="1" max="100"></label>
     </div>`;
-    fields += `<div class="fields-row" id="paper-range-fields"${state.paperDirection === 'range' ? '' : ' hidden'}>
+    fields += `<div class="fields-row${state.paperDirection === 'range' ? '' : ' is-hidden'}" id="paper-range-fields">
       <label class="field small">最小余弦距离<input id="distance-min" type="number" value="${state.distanceMin}" min="0" max="2" step=".05"></label>
       <label class="field small">最大余弦距离<input id="distance-max" type="number" value="${state.distanceMax}" min="0" max="2" step=".05"></label>
     </div>`;
@@ -361,13 +399,23 @@ function renderMode() {
   $('#mode-fields').innerHTML = fields;
 
   if (entrance === 'paper') {
+    // The seed defaults to the paper the reader was just on, or the last
+    // one they drew. The entrance says "I already have a paper", and the
+    // paper they have is almost always that one — making them search for
+    // it first is a step they did not ask for.
+    if (!state.seedKey) {
+      // The paper just opened, then the ones drawn in this session, then
+      // the recorded history — which is the one that is always there.
+      const lastDrawn = (state.drawHistory || []).filter(Boolean)[0]
+        || (state.recentKeys || []).find(key => key);
+      state.seedKey = state.current?.key || lastDrawn || '';
+    }
     const host = $('#draw-seed-picker');
     if (host && !host.getValue) {
-      paperPicker(host, paperOptions(state.papers, state.seedKey || state.current?.key),
-        {value: state.seedKey || state.current?.key || '', placeholder: '输入标题、作者或年份来搜索…',
+      paperPicker(host, paperOptions(state.papers, state.seedKey),
+        {value: state.seedKey, placeholder: '输入标题、作者或年份来搜索…',
          onChange: key => { state.seedKey = key; rememberEntrance(); }});
     }
-    if (!state.seedKey && state.current?.key) state.seedKey = state.current.key;
   }
   if (entrance === 'idea' && $('#draw-idea')) $('#draw-idea').focus();
   bindMaterialField();
@@ -379,20 +427,31 @@ function renderMode() {
     if (note) note.textContent = state.ordering === 'forgotten'
       ? '优先遇见本工具里还没访问过的文献，都读过时抽取最早访问的一组。'
       : '在候选集中等概率抽取，每篇文献机会相同。';
+    // The line under the draw button is the one the reader reads before
+    // clicking, so it has to follow the control. It used to be set only
+    // when the whole panel was rendered, and the two then said different
+    // things at the same time.
+    updateDrawExplanation();
     rememberEntrance();
+    // The panel is not rebuilt here: that would replace the select the
+    // reader is using, and the focus would go with it.
   };
   const ideaDirection = $('#draw-idea-direction');
   if (ideaDirection) ideaDirection.onchange = () => {
     state.ideaDirection = ideaDirection.value;
     const range = $('#idea-range-fields');
-    if (range) range.hidden = state.ideaDirection !== 'range';
+    // `hidden` is only a hint: a rule with `display:flex` overrides it, so
+    // the fields have to be hidden by a class the stylesheet knows.
+    if (range) range.classList.toggle('is-hidden', state.ideaDirection !== 'range');
+    updateDrawExplanation();
     rememberEntrance();
   };
   const paperDirection = $('#draw-paper-direction');
   if (paperDirection) paperDirection.onchange = () => {
     state.paperDirection = paperDirection.value;
     const range = $('#paper-range-fields');
-    if (range) range.hidden = state.paperDirection !== 'range';
+    if (range) range.classList.toggle('is-hidden', state.paperDirection !== 'range');
+    updateDrawExplanation();
     rememberEntrance();
   };
   const drawer = $('.word-drawer');
@@ -402,7 +461,16 @@ function renderMode() {
   };
   if (drawer && drawer.open) loadWordCloud();
 
-  $('#draw-explanation').textContent = {
+  updateDrawExplanation();
+}
+
+/* What the draw will do, in one place. The controls and this line are
+   derived from the same state, so they cannot say different things. */
+function updateDrawExplanation(){
+  const box = $('#draw-explanation');
+  if (!box) return;
+  const entrance = state.entrance;
+  box.textContent = {
     chance: state.ordering === 'forgotten'
       ? '优先遇见还没读过的文献，都读过时抽取最早访问的一组。'
       : '在完整候选集中等概率抽取，每篇文献机会相同。',
@@ -536,8 +604,13 @@ async function drawPaper(){
     const result = await api('/draw', body);
     state.current = result.paper;
     state.excluded = [...new Set([...state.excluded, result.paper.key])];
-    const distanceNote = result.paper.distance !== undefined && result.paper.distance !== null
-      ? `<span class="distance-note">与参照的余弦距离 ${Number(result.paper.distance).toFixed(3)}</span>` : '';
+    state.drawHistory = [result.paper.key, ...(state.drawHistory || [])].slice(0, 20);
+    // The distance is on the paper the draw returned. It was checked in the
+    // wrong place once, so the note never appeared and the reader had no
+    // way to see how far the paper was from the one they started from.
+    const paperDistance = result.paper && result.paper.distance;
+    const distanceNote = typeof paperDistance === 'number' && Number.isFinite(paperDistance)
+      ? `<span class="distance-note">与参照的余弦距离 ${paperDistance.toFixed(3)}</span>` : '';
     $('#draw-result').innerHTML = `<div class="box result-box"><div class="result-head"><span class="section-kicker">DRAWN</span><h2>这一次，遇见它</h2></div><span class="helper">从 ${result.candidates} 篇候选中随机抽取</span>${distanceNote}</div><div class="result-highlight">${card(result.paper)}</div><div class="actions"><button id="skip-paper" class="secondary">跳过，再抽一篇</button><button id="reset-round" class="link-button">清空本轮排除记录</button></div>`;
     bindCards($('#draw-result'));
     $('#skip-paper').onclick = action(async () => { await api('/papers/' + state.current.key + '/skip', {}); await drawPaper(); });

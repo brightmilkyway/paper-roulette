@@ -298,10 +298,17 @@ export PAPER_ROULETTE_AI_API_KEY=sk-...
 ## 测试
 
 ```bash
+# 后端：本地 mock 与合成数据，不产生模型费用
 python -m pytest tests -q
+
+# 界面：真实浏览器跑真实服务器，用演示模式的合成文献
+npm install
+npx playwright test
 ```
 
-全部是本地 mock 与合成数据，不产生模型费用。
+界面测试不需要 Zotero，也不需要语义索引——演示模式的文献是合成的，所以第一次跑也能过。CI 里两组都跑，界面那组失败时会留下 trace。
+
+需要 `npx playwright install chromium` 下载浏览器（约 150 MB）。
 
 ## 目录
 
