@@ -89,3 +89,21 @@
 .picker-name input.invalid{border-color:#c07a5a;background:#fdf4ef}
 .picker-actions{display:flex;gap:8px}
 .picker-manual-list{margin-top:8px;max-height:320px;overflow-y:auto}
+
+/* --- Corpus Studio ---------------------------------------------------- */
+.studio-layout{display:grid;grid-template-columns:minmax(240px,320px) minmax(0,1fr);gap:14px;align-items:start}
+.studio-list{display:flex;flex-direction:column;gap:6px;margin-top:10px}
+.studio-item{display:grid;gap:2px;text-align:left;background:none;border:1px solid #e2e6da;border-radius:8px;padding:9px 11px;cursor:pointer;font:inherit;color:inherit}
+.studio-item:hover{border-color:#b9c4a4;background:#f6f8f1}
+.studio-item-name{font-size:13px;font-weight:600}
+.studio-item-meta{font-size:11px;color:#6b7359}
+.studio-item-desc{font-size:11px;color:#8a917a;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.studio-detail-head{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+.studio-detail-head h2{margin:0}
+.studio-actions{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+.studio-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;margin:14px 0}
+.studio-grid h3{font-size:12px;margin:0 0 6px;color:#6b7359;letter-spacing:.06em}
+.studio-detail details{margin-top:12px;font-size:12px}
+.studio-detail summary{cursor:pointer;color:#6b7359}
+.studio-detail pre.mono{font-size:11px;background:#f6f8f1;padding:10px;border-radius:6px;overflow:auto}
+@media (max-width:900px){.studio-layout{grid-template-columns:1fr}}

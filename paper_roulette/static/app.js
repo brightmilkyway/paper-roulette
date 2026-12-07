@@ -2,7 +2,7 @@
 const $ = (s, root=document) => root.querySelector(s);
 const $$ = (s, root=document) => [...root.querySelectorAll(s)];
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const state = {token:'',ai:{},papers:[],collections:[],basket:new Map(),current:null,mode:'random',excluded:[],feedback:{},jobs:new Set(),external:[],page:'discovery'};
+const state = {token:'',ai:{},papers:[],collections:[],basket:new Map(),current:null,mode:'random',excluded:[],feedback:{},jobs:new Set(),external:[],page:'discovery',batchCorpusId:'',batchCorpusName:'',batchCorpusKeys:[]};
 function notice(text,error=false){const n=$('#notice');n.textContent=text;n.classList.toggle('error',error);n.hidden=!text;}
 async function api(path, body, method){const response=await fetch('/api'+path,{method:method||(body===undefined?'GET':'POST'),headers:{'Content-Type':'application/json','X-Paper-Token':state.token},...(body!==undefined?{body:JSON.stringify(body)}:{})});let data;try{data=await response.json()}catch{throw Error('服务器没有返回有效数据，请查看启动窗口。')}if(!response.ok)throw Error(typeof data.detail==='string'?data.detail:JSON.stringify(data.detail));return data;}
 function action(fn){return async event=>{try{await fn(event)}catch(error){notice(error.message,true)}}}
@@ -13,8 +13,8 @@ function card(p){return `<article class="paper-card" data-key="${esc(p.key)}"><d
 function bindCards(root=document){$$('[data-open]',root).forEach(b=>b.onclick=action(()=>openPaper(b.dataset.open)));$$('[data-add]',root).forEach(b=>b.onclick=action(async()=>{const p=state.papers.find(x=>x.key===b.dataset.add)||state.current;if(p&&p.key===b.dataset.add)addBasket(p);else addBasket((await api('/papers/'+b.dataset.add)).paper);b.textContent='✓ 已加入'}));}
 function addBasket(p){state.basket.set(p.key,p);$('#basket-count').textContent=state.basket.size;notice(`已加入速刷集合，共 ${state.basket.size} 篇。`)}
 async function loadLibrary(refresh=false){const [lib,cols]=await Promise.all([api('/library?limit=2000'+(refresh?'&refresh=true':'')),api('/collections')]);state.papers=lib.items;state.collections=cols.collections;return lib}
-function changePage(page){state.page=page;$$('nav a').forEach(a=>a.classList.toggle('active',a.dataset.page===page));const names={discovery:'发现',explorer:'论文探索',batch:'批量速刷',discoveries:'我的发现',journals:'期刊动态',bridges:'跨界假设',settings:'设置'};$('#breadcrumb').textContent='探索空间 / '+(names[page]||'发现');}
-async function route(){const page=(location.hash||'#discovery').slice(1).split('/')[0];changePage(page);notice('');if(page==='explorer')return renderExplorer();if(page==='batch')return renderBatch();if(page==='discoveries')return renderDiscoveries();if(page==='bridges')return renderBridges();if(page==='journals')return renderJournals();if(page==='settings')return renderSettings();return renderDiscovery()}
+function changePage(page){state.page=page;$$('nav a').forEach(a=>a.classList.toggle('active',a.dataset.page===page));const names={discovery:'发现',explorer:'论文探索',batch:'批量速刷',discoveries:'我的发现',journals:'期刊动态',bridges:'跨界假设',settings:'设置',corpora:'研究集合'};$('#breadcrumb').textContent='探索空间 / '+(names[page]||'发现');}
+async function route(){const page=(location.hash||'#discovery').slice(1).split('/')[0];changePage(page);notice('');if(page==='explorer')return renderExplorer();if(page==='batch')return renderBatch();if(page==='discoveries')return renderDiscoveries();if(page==='bridges')return renderBridges();if(page==='journals')return renderJournals();if(page==='settings')return renderSettings();if(page==='corpora')return renderCorpusStudio();return renderDiscovery()}
 async function renderSettings(){
   const data=await api('/settings');
   const sourceName={env:'环境变量',settings:'本页设置',default:'默认值'};
@@ -51,6 +51,86 @@ async function renderSettings(){
   });
   $('#reload-settings').onclick=action(renderSettings);
 }
+async function renderCorpusStudio(){
+  const host=$('#content');
+  host.innerHTML=intro('CORPUS STUDIO','研究集合','一次组装好的材料，可以交给任何功能。这里是管理它们的地方。')+'<div id="studio-body"><p class="loading"><span class="spinner"></span>正在读取…</p></div>';
+  const body=$('#studio-body');
+  const render=async()=>{
+    const list=(await api('/corpora')).corpora||[];
+    if(!list.length){
+      body.innerHTML='<section class="box"><p class="helper">还没有研究集合。抽卡时用「材料范围」选一组材料，或在论文探索、批量速刷里保存一份。</p></section>';
+      return;
+    }
+    body.innerHTML='<div class="studio-layout"><section class="box"><h2>全部研究集合</h2><div id="studio-list" class="studio-list"></div></section><section class="box" id="studio-detail"><p class="helper">左边选一个集合。</p></section></div>';
+    const listHost=body.querySelector('#studio-list');
+    listHost.innerHTML=list.map(row=>`<button type="button" class="studio-item" data-corpus="${esc(row.corpus_id||row.id)}">
+        <span class="studio-item-name">${esc(row.name||'未命名')}</span>
+        <span class="studio-item-meta">${row.member_count||0} 篇 · ${esc(row.membership_mode||'live')} · v${row.corpus_version||1}</span>
+        <span class="studio-item-desc">${esc((row.description||'').slice(0,60))}</span>
+      </button>`).join('');
+    listHost.querySelectorAll('[data-corpus]').forEach(button=>button.onclick=action(()=>showCorpusDetail(button.dataset.corpus,render)));
+  };
+  const showCorpusDetail=async(id,reload)=>{
+    const detail=body.querySelector('#studio-detail');
+    detail.innerHTML='<p class="loading"><span class="spinner"></span>正在读取…</p>';
+    let d;
+    try{ d=await api('/corpora/'+id+'/detail'); }
+    catch(error){ detail.innerHTML=`<p class="picker-warning">${esc(error.message)}</p>`; return; }
+    const avail=d.availability||{};
+    const sourceRows=Object.entries(d.by_source||{}).map(([label,slot])=>`<tr><td>${esc(label)}</td><td>${slot.members||0}</td><td>${slot.unique||0}</td></tr>`).join('');
+    const versions=(d.versions||[]).map(v=>`<tr><td>v${v.version}</td><td>${esc(String(v.previous_fingerprint||'').slice(0,8)||'（新建）')}</td><td>${esc(String(v.fingerprint||'').slice(0,8))}</td><td>${esc(String(v.created||'').slice(0,19).replace('T',' '))}</td></tr>`).join('');
+    const capRows=Object.entries(avail).map(([name,slot])=>`<tr><td>${esc(capabilityLabel(name))}</td><td>${slot.available!==undefined?slot.available:slot.yes}</td><td>${slot.unavailable!==undefined?slot.unavailable:slot.no}</td><td>${slot.unknown||0}</td></tr>`).join('');
+    detail.innerHTML=`<div class="studio-detail">
+      <div class="studio-detail-head"><h2>${esc(d.name)}</h2><span class="tiny-tag">${esc(d.membership_mode)} · v${d.corpus_version} · ${d.member_count} 篇</span></div>
+      <p class="helper">${esc(d.description||'（没有说明）')}</p>
+      <div class="studio-actions">
+        <button id="studio-edit" class="secondary">改名与说明</button>
+        <button id="studio-refresh" class="primary" ${d.membership_mode==='live'?'':'disabled'}>刷新</button>
+        <button id="studio-compare" class="secondary">与另一个集合比较</button>
+        <button id="studio-delete" class="link-button">删除</button>
+      </div>
+      <div class="studio-grid">
+        <div><h3>来源贡献</h3><table class="matrix-table"><thead><tr><th>来源</th><th>成员</th><th>独有</th></tr></thead><tbody>${sourceRows||'<tr><td colspan="3">没有来源记录。</td></tr>'}</tbody></table></div>
+        <div><h3>材料完整度</h3><table class="matrix-table"><thead><tr><th>能力</th><th>有</th><th>没有</th><th>未知</th></tr></thead><tbody>${capRows||'<tr><td colspan="4">没有记录。</td></tr>'}</tbody></table></div>
+      </div>
+      <details><summary>版本变化（${(d.versions||[]).length} 次）</summary><table class="matrix-table"><thead><tr><th>版本</th><th>旧指纹</th><th>新指纹</th><th>时间</th></tr></thead><tbody>${versions||'<tr><td colspan="4">还没有刷新过。</td></tr>'}</tbody></table></details>
+      <details><summary>筛选条件</summary><pre class="mono">${esc(JSON.stringify(d.filters||{},null,2))}</pre></details>
+    </div>`;
+    const refresh=async()=>{
+      const result=await api('/corpora/'+id+'/refresh',{});
+      notice(result.message||'已刷新。');
+      await reload();
+    };
+    detail.querySelector('#studio-refresh').onclick=action(refresh);
+    detail.querySelector('#studio-edit').onclick=action(async()=>{
+      const name=prompt('名字',d.name);
+      if(name===null)return;
+      const description=prompt('说明',d.description||'');
+      if(description===null)return;
+      const saved=await api('/corpora/'+id,{name:name.trim(),description:description.trim()},'PATCH');
+      notice(saved.note||'已保存。');
+      await reload();
+    });
+    detail.querySelector('#studio-delete').onclick=action(async()=>{
+      if(!confirm('删除这个研究集合？文献本身不受影响。'))return;
+      await api('/corpora/'+id,{},'DELETE');
+      notice('已删除。');
+      await reload();
+    });
+    detail.querySelector('#studio-compare').onclick=action(async()=>{
+      const all=(await api('/corpora')).corpora||[];
+      const others=all.filter(row=>(row.corpus_id||row.id)!==id);
+      if(!others.length){ notice('没有别的集合可以比较。'); return; }
+      const choice=prompt('和哪个集合比较？\n'+others.map((row,index)=>`${index+1}. ${row.name}`).join('\n'),'1');
+      const index=Number(choice)-1;
+      if(!others[index])return;
+      const result=await api('/corpora/compare?a='+encodeURIComponent(id)+'&b='+encodeURIComponent(others[index].corpus_id||others[index].id));
+      notice(`${result.a.name}（${result.a.count} 篇）与 ${result.b.name}（${result.b.count} 篇）：共有 ${result.shared} 篇，各有 ${result.only_a} / ${result.only_b} 篇。`);
+    });
+  };
+  await render();
+}
+function capabilityLabel(name){return ({metadata:'题录',abstract:'摘要',vector:'向量',fulltext:'全文',year:'年份',item_type:'类型',journal:'刊名',tags:'标签'})[name]||name;}
 async function renderDiscovery(){$('#content').replaceChildren($('#discovery-template').content.cloneNode(true));$('#today').textContent=new Intl.DateTimeFormat('zh-CN',{month:'long',day:'numeric',weekday:'long'}).format(new Date());$('#library-total').textContent=state.papers.length;$$('[data-mode]').forEach(b=>b.onclick=()=>{state.mode=b.dataset.mode;$$('[data-mode]').forEach(x=>x.classList.toggle('active',x===b));renderMode()});renderMode();bindIndexCard();$('#draw').onclick=action(drawPaper);const discoveries=await api('/discoveries');const keys=[...new Set(discoveries.history.filter(h=>h.kind==='draw').map(h=>h.paper_key))].slice(0,3);const papers=keys.map(k=>state.papers.find(p=>p.key===k)).filter(Boolean);$('#recent-papers').innerHTML=papers.length?papers.map(card).join(''):empty('还没有偶遇记录。抽一篇论文，让探索开始。');bindCards($('#recent-papers'));}
 async function loadIndexInfo(){const info=$('#index-info');if(!info)return;try{const s=await api('/index/status');if(!s.available){info.textContent='索引状态不可用：'+(s.error||'未知原因');return}const parts=[(s.documents||'?')+' 个文本块','模型 '+(s.model||'?')];if(s.last_update)parts.push('上次更新 '+String(s.last_update).slice(0,19).replace('T',' '));if(s.running)parts.push('有更新正在进行');info.innerHTML=esc(parts.join(' · '))+'<br><span class="coverage">新入库的文献需更新索引后才能被语义检索召回；更新只处理新增与变更的条目。</span>'}catch(e){info.textContent='读取索引状态失败：'+e.message}}
 function bindIndexCard(){loadIndexInfo();const run=async force=>{if(!confirm(force?'整库重建会重新嵌入全部条目，非常慢（可能 20 分钟以上）并消耗嵌入额度。确定继续？':'将更新语义索引（只处理新增与变更的条目）。确定继续？'))return;const r=await api('/index/update',{confirm:true,force});notice('索引更新已开始，进度显示在卡片里。');watchJob(r.job_id,'#index-info','#index-info')};const u=$('#index-update'),b=$('#index-rebuild');if(u)u.onclick=action(()=>run(false));if(b)b.onclick=action(()=>run(true))}
@@ -238,7 +318,7 @@ function matrixView(value){const m=value.matrix;if(!m||!m.dimensions||!m.cells||
 async function startAnalysis(body,jobTarget,reportTarget,owner){if(!$('#cloud-consent').checked)throw Error('请先确认将选中文本发送给当前 AI 服务。');const button=$('#analyze-paper')||$('#analyze-batch');if(button){if(button.disabled)throw Error('这个任务已经在进行中，请等待它完成。');button.disabled=true}try{const result=await api('/analyze',{...body,allow_cloud:true});const target=$(jobTarget);if(target)target.innerHTML=`<div class="job-bar"><span class="spinner"></span>任务已排队。报告与进度会自动保存。</div>`;notice('AI 任务已开始。你可以继续浏览，报告会保存在「我的发现」。');watchJob(result.job_id,jobTarget,reportTarget,owner);}finally{if(button)button.disabled=false}}
 function watchJob(id,jobTarget,reportTarget,owner){if(state.jobs.has(id))return;state.jobs.add(id);const poll=async()=>{try{const job=await api('/jobs/'+id);const el=$(jobTarget);if(el)el.innerHTML=`<div class="job-bar">${['queued','running'].includes(job.status)?'<span class="spinner"></span>':''}${esc(job.progress||job.status)}${job.error?'<p>'+esc(job.error)+'</p>':''}</div>`;if(['completed','partial','failed','interrupted'].includes(job.status)){state.jobs.delete(id);const here=jobOwnerMatches(owner);if(here){if(job.result.report&&$(reportTarget))$(reportTarget).innerHTML=reportView(job.result.report,job.result.report_id);else if(job.result.cards?.length&&$(reportTarget))$(reportTarget).innerHTML=job.result.cards.map(c=>reportView(c)).join('');}if(job.status==='completed')notice(here?'分析完成，报告已保存。':'分析完成，报告已保存到「我的发现」。');else notice((job.error||'部分论文未能完成，成功结果已保留。')+(here?'':' 报告可在「我的发现」中查看。'),job.status==='failed');return}setTimeout(poll,1800)}catch(error){state.jobs.delete(id);notice('任务状态查询失败：'+error.message+'。可在我的发现中查看已保存的报告。',true)}};poll();}
 function jobOwnerMatches(owner){if(!owner)return true;if(owner.scope==='paper')return state.page==='explorer'&&state.current?.key===owner.key;if(owner.scope==='batch')return state.page==='batch';if(owner.scope==='journal')return state.page==='journals';return true}
-async function renderBatch(){$('#content').innerHTML=intro('BATCH REVIEW','把论文放在一起，看看它们如何对话','订阅期刊的目录速刷、在库文献的期刊筛选、自己挑的组合——三种入口，同一套深度比较。')+`<div class="batch-tabs"><button data-batchmode="subscribed" class="active">订阅期刊速刷</button><button data-batchmode="library">在库文献速刷</button><button data-batchmode="custom">自定义速刷</button></div><div class="batch-columns"><section class="box" id="batch-source"></section><section><div class="box"><span class="section-kicker">YOUR READING SET</span><h2>这次一起读 <span id="set-count"></span></h2><div id="reading-set"></div><label class="field">阅读专题名称<input id="topic-name" type="text" placeholder="如：叙事沉浸与读者情绪"></label><div class="actions"><button id="save-topic" class="secondary">保存阅读专题</button></div><label class="field">整组追问（越具体，比较越有针对性）<textarea id="batch-question" placeholder="例如：这些研究对「读者参与」的操作化定义有哪些分歧？谁的证据更强？"></textarea></label>${cloudConsent()}<div class="actions"><button id="analyze-batch" class="primary">生成深度比较报告 ↗</button></div><p class="helper">每批最多 30 篇：先给每篇做证据提炼，再做跨文献比较；已验证的结果会缓存，缺少全文时单独标明。</p><div id="batch-job"></div></div></section></div><section id="batch-report"></section>`;
+async function renderBatch(){$('#content').innerHTML=intro('BATCH REVIEW','把论文放在一起，看看它们如何对话','订阅期刊的目录速刷、在库文献的期刊筛选、自己挑的组合——三种入口，同一套深度比较。')+`<div class="batch-tabs"><button data-batchmode="subscribed" class="active">订阅期刊速刷</button><button data-batchmode="library">在库文献速刷</button><button data-batchmode="custom">自定义速刷</button><button data-batchmode="corpus">用研究集合</button></div><div class="batch-columns"><section class="box" id="batch-source"></section><section><div class="box"><span class="section-kicker">YOUR READING SET</span><h2>这次一起读 <span id="set-count"></span></h2><div id="reading-set"></div><label class="field">阅读专题名称<input id="topic-name" type="text" placeholder="如：叙事沉浸与读者情绪"></label><div class="actions"><button id="save-topic" class="secondary">保存阅读专题</button></div><label class="field">整组追问（越具体，比较越有针对性）<textarea id="batch-question" placeholder="例如：这些研究对「读者参与」的操作化定义有哪些分歧？谁的证据更强？"></textarea></label>${cloudConsent()}<div class="actions"><button id="analyze-batch" class="primary">生成深度比较报告 ↗</button></div><p class="helper">每批最多 30 篇：先给每篇做证据提炼，再做跨文献比较；已验证的结果会缓存，缺少全文时单独标明。</p><div id="batch-job"></div></div></section></div><section id="batch-report"></section>`;
 let batchmode='subscribed',lastPicks=[],selected=new Set();
 const renderSet=()=>{const n=state.basket.size+state.external.length;$('#set-count').textContent='· '+n+' 篇';$('#reading-set').innerHTML=([...state.basket.values()].map(p=>`<div class="basket-row"><span class="title">${esc(p.title)}</span><button data-remove="${esc(p.key)}">移出</button></div>`).join('')+state.external.map((p,i)=>`<div class="basket-row"><span class="title">${esc(p.title)} <small>目录 / 摘要</small></span><button data-remove-external="${i}">移出</button></div>`).join(''))||empty('从左边加入文献，组成一个阅读集合。');$$('[data-remove]').forEach(b=>b.onclick=()=>{state.basket.delete(b.dataset.remove);$('#basket-count').textContent=state.basket.size;renderSet()});$$('[data-remove-external]').forEach(b=>b.onclick=()=>{state.external.splice(Number(b.dataset.removeExternal),1);renderSet()})};
 const selBar=()=>selected.size?`<div class="selbar"><span>已选 <b>${selected.size}</b> 条</span><button class="secondary" data-sel="add">加入速刷</button><button class="secondary" data-sel="keep">存入 Zotero</button><button class="secondary" data-sel="translate">AI 翻译</button><button class="link-button" data-sel="all">全选</button><button class="link-button" data-sel="none">取消选择</button></div>`:'';
@@ -250,18 +330,59 @@ if(kind==='translate'){const r=await api('/translate',{items:rows.map(p=>({exter
 const pickRow=p=>{const id=p.external_id||p.key;const tr=p.zh?`<div class="translation"><p class="translation-label">AI 翻译</p><p class="translated-title">${esc(p.zh.title||'')}</p>${p.zh.abstract?`<p class="translated-abstract">${esc(p.zh.abstract)}</p>`:''}</div>`:'';return `<div class="pick-row"><label class="pick-check"><input type="checkbox" data-pick="${esc(id)}" ${selected.has(id)?'checked':''}></label><div class="pick-body"><div class="meta">${esc(p.date||'')}${p.journal?' · '+esc(p.journal):''}${p.rank?' · 推荐序 '+esc(p.rank):''}${p.issue?' · 第 '+esc(p.issue)+' 期':''}${p.key?' · 已在库':''}</div><h3>${esc(p.title)}</h3>${tr}${p.fit?`<p class="pick-fit"><span class="claim-kind">为什么值得读</span>${esc(p.fit)}</p>`:''}${p.caution?`<p class="pick-caution"><span class="claim-kind">注意</span>${esc(p.caution)}</p>`:''}${p.abstract?`<p class="abstract-full">${esc(String(p.abstract).slice(0,600))}${String(p.abstract).length>600?'…':''}</p>`:''}<div class="journal-actions">${p.url?`<a class="link-button" href="${esc(p.url)}" target="_blank" rel="noopener">原文 ↗</a>`:''}${p.key?`<button class="link-button" data-open="${esc(p.key)}">探索这篇 →</button>`:''}${p.doi?`<a class="link-button" href="https://doi.org/${esc(p.doi)}" target="_blank" rel="noopener">DOI ↗</a>`:''}</div></div></div>`};
 const renderList=()=>{const host=$('#list-host');if(!host)return;host.innerHTML=`<div class="pick-list">${lastPicks.map(pickRow).join('')||empty('没有条目。')}</div>`;refreshBar()};
 const consented=()=>{const c=$('#cloud-consent');if(!c||!c.checked)throw Error('请先勾选下方的发送确认框。');return true};
+const loadCorpusMode=async()=>{
+  const host=$('#batch-source');
+  selected.clear();
+  const list=(await api('/corpora')).corpora||[];
+  if(!list.length){
+    host.innerHTML='<h2>用研究集合</h2><p class="helper">还没有研究集合。先到「研究集合」页建一个，或在发现页用「材料范围」选一组材料并保存。</p>';
+    return;
+  }
+  host.innerHTML=`<h2>用研究集合</h2><p class="helper">选一个集合，它的成员会直接成为这次一起读的文献。集合里的筛选条件与来源都在报告的材料范围里记着。</p>
+    <div class="fields-row"><label class="field">研究集合<select id="corpus-select">${list.map(row=>`<option value="${esc(row.corpus_id||row.id)}">${esc(row.name||'未命名')}（${row.member_count||0} 篇 · ${esc(row.membership_mode||'live')}）</option>`).join('')}</select></label></div>
+    <p class="helper" id="corpus-note"></p>`;
+  const select=host.querySelector('#corpus-select');
+  const note=host.querySelector('#corpus-note');
+  const loadCorpusIntoSet=async()=>{
+    const id=select.value;
+    if(!id)return;
+    const detail=await api('/corpora/'+id+'/detail');
+    const members=detail.member_count||0;
+    note.textContent=`「${detail.name}」有 ${members} 篇（${detail.membership_mode==='live'?'动态集合，成员随来源变化':'快照，成员固定'}）。每次最多分析 30 篇。`;
+    if(members>30){
+      note.textContent+=` 超过 30 篇，需要先缩小范围。`;
+      select.disabled=true;
+    }else{
+      select.disabled=false;
+      state.batchCorpusId=id;
+      state.batchCorpusName=detail.name;
+      const keys=(detail.sources||[]).length?[]:[];
+      state.batchCorpusKeys=[];
+      // The papers themselves come from the corpus endpoint; the
+      // selection is applied when the analysis starts.
+      const preview=await api('/corpora/'+id);
+      state.batchCorpusKeys=(preview.members||[]).map(m=>m.zotero_key).filter(Boolean);
+      selected.clear();
+      state.batchCorpusKeys.forEach(key=>selected.add(key));
+      refreshBar();
+    }
+  };
+  select.onchange=action(loadCorpusIntoSet);
+  await loadCorpusIntoSet();
+};
 const loadMode=async()=>{const host=$('#batch-source');selected.clear();
 if(batchmode==='subscribed'){const subs=(await api('/subscriptions')).subscriptions;host.innerHTML=`<h2>订阅期刊速刷</h2><p class="helper">选定期刊后，工具抓取它的<b>完整目录</b>（不是从你已有的库里筛），再由 AI 结合你的问题挑出必读的几篇。</p>${subs.length?`<div class="fields-row"><label class="field">期刊<select id="jr-sub">${subs.map(s=>`<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('')}</select></label><label class="field small">最多选<input id="jr-picks" type="number" value="8" min="1" max="30"></label></div><label class="field">你的问题（筛选依据）<textarea id="jr-question" rows="3" placeholder="例如：我在做 AI 生成文本的作者身份判断，这批目录里哪些和这个问题直接相关？"></textarea></label><div class="fields-row"><label class="field small">期号<input id="jr-issue" type="text" placeholder="选填"></label><label class="field small">起始日期<input id="jr-since" type="text" placeholder="2026-01-01"></label><label class="field small">结束日期<input id="jr-until" type="text" placeholder="2026-12-31"></label><label class="field small">只看最新<input id="jr-latest" type="number" placeholder="选填"></label></div>${cloudConsent()}<div class="actions"><button id="jr-run" class="primary">抓目录并让 AI 筛选 ↗</button></div>`:empty('还没有订阅期刊。先到「期刊动态」订阅一本，这里就能直接对它的最新目录做速刷。')}<div id="list-host"></div><div id="selbar-slot"></div>`;
   const run=$('#jr-run');if(run)run.onclick=action(async()=>{consented();$('#list-host').innerHTML='<p class="loading"><span class="spinner"></span>抓取目录并筛选…（目录较大时约 1 分钟）</p>';const r=await api('/journal-review',{subscription:$('#jr-sub').value,question:$('#jr-question').value.trim(),max_picks:Number($('#jr-picks').value)||8,issue:$('#jr-issue').value.trim(),since:$('#jr-since').value.trim(),until:$('#jr-until').value.trim(),latest:Number($('#jr-latest').value)||0,allow_cloud:true});lastPicks=r.picks;selected.clear();$('#list-host').innerHTML=`<div class="report-heading"><h2>${esc(r.journal)} · 建议必读 ${r.picks.length} 篇</h2></div><p class="helper">审读目录 ${r.catalog_total} 条，实际评估 ${r.reviewed} 条${r.cached_feed?'（目录来自缓存）':''}。判断维度由模型就这批目录给出，不是固定模板。</p>${r.dimensions.length?`<p class="helper">它用的判断维度：${r.dimensions.map(d=>`<span class="badge">${esc(d)}</span>`).join('')}</p>`:''}${(r.warnings||[]).map(w=>`<p class="report-warning">${esc(w)}</p>`).join('')}<div id="list-host-inner"></div>${r.rejected_note?`<p class="helper">未入选说明：${esc(r.rejected_note)}</p>`:''}`;lastPicks=r.picks;const inner=$('#list-host-inner');inner.innerHTML=`<div class="pick-list">${lastPicks.map(pickRow).join('')||empty('没有条目入选，可放宽范围或换个问法。')}</div>`;refreshBar();notice(`已筛选：${r.picks.length} 篇建议必读。勾选后可批量加入速刷或存入 Zotero。`)})}
 if(batchmode==='library'){host.innerHTML=`<h2>在库文献速刷</h2><p class="helper">从已有文献库按期刊/会议筛选。名称可能有拼写变体，可先让 AI 归类，<b>再人工确认</b>。</p>${cloudConsent()}<div class="actions"><button id="lib-venues" class="secondary">载入期刊列表</button><button id="lib-group" class="secondary">AI 归类（需确认）</button></div><div id="lib-out"></div><div id="list-host"></div><div id="selbar-slot"></div>`;
   $('#lib-venues').onclick=action(async()=>{$('#lib-out').innerHTML='<p class="loading"><span class="spinner"></span>读取期刊列表…</p>';const r=await api('/venues');lastPicks=[];selected.clear();$('#lib-out').innerHTML=`<p class="helper">库里共 ${r.total} 个期刊/会议名称，覆盖 ${r.papers_with_venue} 篇（全库 ${r.library_total} 篇）。点名称即筛选该刊文献。</p><div class="venue-list">${r.venues.slice(0,80).map(v=>`<div class="venue-row"><button class="link-button" data-venue="${esc(v.name)}">${esc(v.name)}</button><small>${v.count} 篇${v.year_from?' · '+v.year_from+'–'+v.year_to:''}</small></div>`).join('')}</div>`;renderList();$$('[data-venue]').forEach(b=>b.onclick=action(async()=>{const rows=state.papers.filter(p=>p.journal===b.dataset.venue).sort((a,c)=>String(c.date||'').localeCompare(String(a.date||'')));lastPicks=rows.slice(0,60);selected.clear();$('#list-host').innerHTML=`<h3>${esc(b.dataset.venue)} · ${rows.length} 篇</h3>`;renderList();notice(`已载入 ${lastPicks.length} 篇。勾选后可批量操作。`)}))});
   $('#lib-group').onclick=action(async()=>{consented();$('#lib-out').innerHTML='<p class="loading"><span class="spinner"></span>AI 正在归类期刊名称…</p>';const r=await api('/venues/group',{allow_cloud:true});lastPicks=[];selected.clear();$('#lib-out').innerHTML=`<p class="helper">以下是模型提出的归类，<b>请人工确认</b>后再用——它可能把同名不同刊并到一起。</p>${(r.warnings||[]).map(w=>`<p class="report-warning">${esc(w)}</p>`).join('')}${r.groups.map((g,i)=>`<div class="venue-group"><label class="check"><input type="checkbox" data-grp="${i}"> ${esc(g.label)} <small>（${g.count} 篇 / ${g.members.length} 个名称）</small></label><p class="helper">${esc(g.rationale)}</p><div class="badge-row">${g.members.map(m=>`<span class="badge">${esc(m.name)} · ${m.count}</span>`).join('')}</div></div>`).join('')}<div class="actions"><button id="grp-use" class="primary">把勾选的组加入速刷集合</button></div>`;const groups=r.groups;$('#grp-use').onclick=action(()=>{const ids=$$('[data-grp]').filter(x=>x.checked).map(x=>Number(x.dataset.grp));if(!ids.length)throw Error('请先勾选至少一个组。');const keys=new Set();ids.forEach(i=>groups[i].keys.forEach(k=>keys.add(k)));let added=0;keys.forEach(k=>{const paper=state.papers.find(p=>p.key===k);if(paper&&!state.basket.has(k)){state.basket.set(k,paper);added++}});$('#basket-count').textContent=state.basket.size;renderSet();notice(`已加入 ${added} 篇。`)})})}
+if(batchmode==='corpus'){return loadCorpusMode();}
 if(batchmode==='custom'){host.innerHTML=`<h2>自定义速刷</h2><p class="helper">按标题、作者或标签搜索，或从整个合集导入，自由增删。</p><div class="fields-row"><label class="field">标题、作者或标签<input id="batch-search" type="search" placeholder="查找你想放在一起读的文献"></label><label class="field">Zotero 合集<select id="batch-collection">${collectionOptions()}</select></label></div><div class="actions"><button id="batch-find" class="primary">搜索文献</button><button id="batch-semantic" class="secondary">语义检索</button><button id="batch-add-results" class="secondary">全部加入速刷</button><button id="batch-favorites" class="link-button">导入收藏</button></div><p id="batch-search-note" class="helper">搜索结果按日期降序；每次最多展示 40 篇。</p><div id="list-host"></div><div id="selbar-slot"></div>`;
   const search=async semantic=>{$('#list-host').innerHTML='<p class="loading"><span class="spinner"></span>读取文献…</p>';if(semantic){const q=$('#batch-search').value;if(!q.trim())throw Error('请先填写要检索的主题。');const data=await api('/semantic?'+new URLSearchParams({q,collection:$('#batch-collection').value,limit:40}));lastPicks=data.papers;if(data.warnings?.length)notice(data.warnings.join('\n'))}else{const data=await api('/library?'+new URLSearchParams({q:$('#batch-search').value,collection:$('#batch-collection').value,limit:'40'}));lastPicks=data.items;$('#batch-search-note').textContent=`符合条件 ${data.count} 篇，展示 ${lastPicks.length} 篇。`}selected.clear();renderList()};
   $('#batch-find').onclick=action(()=>search(false));$('#batch-semantic').onclick=action(()=>search(true));$('#batch-add-results').onclick=()=>{lastPicks.forEach(p=>{const paper=state.papers.find(x=>x.key===p.key);if(paper)state.basket.set(p.key,paper)});$('#basket-count').textContent=state.basket.size;renderSet();notice(`已加入当前展示的 ${lastPicks.length} 篇。`)};$('#batch-favorites').onclick=action(async()=>{const d=await api('/discoveries');d.feedback.filter(f=>f.favorite).forEach(f=>{const p=state.papers.find(x=>x.key===f.paper_key);if(p)state.basket.set(p.key,p)});$('#basket-count').textContent=state.basket.size;renderSet()})}
 refreshBar()};
 $('#save-topic').onclick=action(async()=>{const name=$('#topic-name').value.trim();if(!name)throw Error('请给阅读专题起个名字。');if(!state.basket.size)throw Error('请先加入 Zotero 文献。外部目录文献可先导入 Zotero。');await api('/topics',{name,keys:[...state.basket.keys()]});notice('阅读专题已保存，可在我的发现中再次打开。')});
-$('#analyze-batch').onclick=action(()=>startAnalysis({keys:[...state.basket.keys()],external:state.external,question:$('#batch-question').value},'#batch-job','#batch-report',{scope:'batch'}));
+$('#analyze-batch').onclick=action(()=>startAnalysis({keys:[...state.basket.keys()],external:state.external,question:$('#batch-question').value,corpus_id:state.batchCorpusId||''},'#batch-job','#batch-report',{scope:'batch'}));
 $$('[data-batchmode]').forEach(b=>b.onclick=()=>{batchmode=b.dataset.batchmode;$$('[data-batchmode]').forEach(x=>x.classList.toggle('active',b===x));loadMode()});
 renderSet();await loadMode();}
 async function renderDiscoveries(){$('#content').innerHTML=intro('MY DISCOVERIES','偶遇之后，留下什么','每一次抽取、一个问题、一组论文，都可以成为下一次探索的起点。')+'<div class="discovery-tabs"><button data-record="history" class="active">偶遇记录</button><button data-record="favorites">收藏与阅读</button><button data-record="topics">阅读专题</button><button data-record="reports">分析报告</button><button data-record="notes">笔记与灵感</button><button data-record="jobs">任务记录</button></div><section id="records" class="box"></section><section id="saved-report"></section>';
@@ -327,6 +448,9 @@ async function renderBridges(){
       <label class="field">目标领域<input id="bridge-target-domain" type="text" placeholder="例如：计算文学 / 大模型文本分析"></label></div>
       <div class="fields-row"><label class="field">源领域文献（每行一个 Zotero key 或标题）<textarea id="bridge-source-keys" rows="2" placeholder="ABCD1234"></textarea></label>
       <label class="field">目标领域文献（每行一个 Zotero key 或标题）<textarea id="bridge-target-keys" rows="2" placeholder="EFGH5678"></textarea></label></div>
+      <div class="fields-row"><label class="field small">源领域材料<select id="bridge-source-corpus"><option value="">手填（上面）</option></select></label>
+      <label class="field small">目标领域材料<select id="bridge-target-corpus"><option value="">手填（上面）</option></select></label></div>
+      <p class="helper" id="bridge-corpus-note">选一个研究集合，它里面的文献会作为这一边的材料；也可以直接在上面手填。</p>
       <div class="fields-row"><label class="field small">状态<select id="bridge-status">${BRIDGE_STATUS.map(s=>`<option value="${s[0]}">${s[1]}</option>`).join('')}</select></label>
       <label class="field">备注<input id="bridge-notes" type="text" placeholder="为什么想到这条假设？"></label></div>
       <h3>结构对应</h3>
@@ -362,11 +486,34 @@ async function renderBridges(){
       const saved=await api('/bridges',{title:$('#bridge-title').value,hypothesis:$('#bridge-hypothesis').value,
         source_domain:$('#bridge-source-domain').value,target_domain:$('#bridge-target-domain').value,
         source_keys:readKeys('#bridge-source-keys'),target_keys:readKeys('#bridge-target-keys'),
+        source_corpus_id:$('#bridge-source-corpus')?.value||'',target_corpus_id:$('#bridge-target-corpus')?.value||'',
         mappings,status:$('#bridge-status').value,notes:$('#bridge-notes').value});
       notice('已保存：'+saved.title);
       await loadBridges();
     }catch(error){warnings.innerHTML=`<p class="report-warning">${esc(error.message)}</p>`;}
   });
+
+  // The two sides may each be a corpus. The picker is the same one the
+  // rest of the application uses.
+  try{
+    const corpora=(await api('/corpora')).corpora||[];
+    for(const side of ['source','target']){
+      const select=document.getElementById('bridge-'+side+'-corpus');
+      if(!select)continue;
+      for(const row of corpora){
+        const option=document.createElement('option');
+        option.value=row.corpus_id||row.id;
+        option.textContent=(row.name||'未命名')+'（'+(row.member_count||0)+' 篇）';
+        select.appendChild(option);
+      }
+      select.onchange=async()=>{
+        const note=document.getElementById('bridge-corpus-note');
+        if(!select.value){ note.textContent='选一个研究集合，它里面的文献会作为这一边的材料；也可以直接在上面手填。'; return; }
+        const detail=await api('/corpora/'+select.value);
+        note.textContent=`「${detail.name}」有 ${detail.member_count} 篇（${detail.membership_mode==='live'?'动态':'快照'}）。`;
+      };
+    }
+  }catch(error){ /* no corpora yet; the hand-written keys still work */ }
 
   await loadBridges();
 }

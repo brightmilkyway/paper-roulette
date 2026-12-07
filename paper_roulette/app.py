@@ -209,6 +209,26 @@ def report_markdown(report):
     return export_module.report_markdown(report)
 
 
+def corpus_summary(members: list) -> dict:
+    """How a collection's members break down.
+
+    The same counting the preview uses, so the Studio and the picker
+    cannot disagree about what a collection contains.
+    """
+    from .corpus import CorpusMember, summarize
+    as_members = {}
+    for member in members or []:
+        item = CorpusMember(
+            work_id=str(member.get('work_id') or ''),
+            zotero_key=str(member.get('zotero_key') or ''),
+            doi=str(member.get('doi') or ''),
+            title=str(member.get('title') or ''),
+            provenance=list(member.get('provenance') or []),
+            availability=dict(member.get('availability') or {}))
+        as_members[item.work_id] = item
+    return summarize(as_members)
+
+
 def create_app(gateway=None, analyzer=None, store=None):
     demo_mode = str(settings.value_of('app.demo') or '').strip().lower() in ('1', 'true', 'yes', 'on')
     if demo_mode and (gateway is None or analyzer is None):
@@ -505,6 +525,34 @@ def create_app(gateway=None, analyzer=None, store=None):
             row['corpus_id'] = row.pop('id', '')
         return {'corpora': rows}
 
+    @app.get('/api/corpora/compare')
+    def compare_corpora(a: str = '', b: str = ''):
+        """Two collections, side by side.
+
+        The interesting number is what they share and what each has alone:
+        the overlap is where the user's two selections meet, and the
+        difference is what each contributed.
+        """
+        if not a or not b:
+            raise HTTPException(422, '请给出两个研究集合。')
+        first = s.corpus(a)
+        second = s.corpus(b)
+        if first is None or second is None:
+            raise HTTPException(404, '有一个研究集合不存在。')
+        left = {m.get('work_id') for m in (first.get('members') or [])}
+        right = {m.get('work_id') for m in (second.get('members') or [])}
+        shared = sorted(left & right)
+        return {
+            'a': {'corpus_id': a, 'name': first.get('name', ''), 'count': len(left)},
+            'b': {'corpus_id': b, 'name': second.get('name', ''), 'count': len(right)},
+            'shared': len(shared),
+            'only_a': len(left - right),
+            'only_b': len(right - left),
+            'shared_keys': shared[:500],
+            'only_a_keys': sorted(left - right)[:500],
+            'only_b_keys': sorted(right - left)[:500],
+        }
+
     @app.get('/api/corpora/{corpus_id}')
     def get_corpus(corpus_id: str):
         row = s.corpus(corpus_id)
@@ -567,6 +615,70 @@ def create_app(gateway=None, analyzer=None, store=None):
         result = preview.to_json()
         result['multi_source'] = getattr(preview, 'multi_source', 0)
         return result
+
+    @app.patch('/api/corpora/{corpus_id}')
+    def edit_corpus(corpus_id: str, body: dict = Body(default={})):
+        """Change a collection's name, description or filters.
+
+        The members are not touched. A live collection's members follow
+        its rules when it is refreshed, so changing the filters changes
+        what it will contain; a snapshot's do not, and saying so is part
+        of the answer.
+        """
+        row = s.corpus(corpus_id)
+        if row is None:
+            raise HTTPException(404, '研究集合不存在。')
+        record = {
+            'corpus_id': corpus_id,
+            'name': str(body.get('name') or row.get('name') or ''),
+            'description': str(body.get('description') or row.get('description') or ''),
+            'membership_mode': str(body.get('membership_mode') or row.get('membership_mode') or 'live'),
+            'sources': body.get('sources') if 'sources' in body else row.get('sources') or [],
+            'filters': body.get('filters') if 'filters' in body else row.get('filters') or {},
+            'operations': body.get('operations') if 'operations' in body else row.get('operations') or [],
+            'corpus_version': int(row.get('corpus_version') or 1),
+            'corpus_fingerprint': row.get('corpus_fingerprint') or '',
+            'manual_keys': body.get('manual_keys') if 'manual_keys' in body else row.get('manual_keys') or [],
+        }
+        if not str(record['name']).strip():
+            raise HTTPException(422, '研究集合需要名字。')
+        # The members stay as they are: the rules changed, and a refresh
+        # applies them.
+        stored = s.save_corpus(record, None)
+        stored['corpus_id'] = stored.pop('id', corpus_id)
+        stored['member_count'] = len(row.get('members') or [])
+        stored['note'] = ('筛选条件已改，刷新后成员才会变。'
+                           if record['membership_mode'] == 'live'
+                           else '这是快照，筛选条件不影响已有成员。')
+        return stored
+
+    @app.get('/api/corpora/{corpus_id}/detail')
+    def corpus_detail(corpus_id: str):
+        """Everything the Studio shows about one collection."""
+        row = s.corpus(corpus_id)
+        if row is None:
+            raise HTTPException(404, '研究集合不存在。')
+        members = row.get('members') or []
+        summary = corpus_summary(members)
+        return {
+            'corpus_id': corpus_id,
+            'name': row.get('name', ''),
+            'description': row.get('description', ''),
+            'membership_mode': row.get('membership_mode', 'live'),
+            'corpus_version': row.get('corpus_version', 1),
+            'corpus_fingerprint': row.get('corpus_fingerprint', ''),
+            'sources': row.get('sources') or [],
+            'filters': row.get('filters') or {},
+            'operations': row.get('operations') or [],
+            'manual_keys': row.get('manual_keys') or [],
+            'member_count': len(members),
+            'by_source': summary['by_source'],
+            'availability': summary['availability'],
+            'multi_source': summary['multi_source'],
+            'versions': s.corpus_versions(corpus_id),
+            'created_at': row.get('created', ''),
+            'updated_at': row.get('updated', ''),
+        }
 
     @app.post('/api/corpora/{corpus_id}/refresh')
     def refresh_corpus(corpus_id: str):
@@ -646,18 +758,31 @@ def create_app(gateway=None, analyzer=None, store=None):
         return {'deleted': corpus_id}
 
     @app.get('/api/words')
-    def word_cloud(collection: str = '', limit: int = 120):
-        """The words the library is made of, for the word-cloud picker.
+    def word_cloud(collection: str = '', limit: int = 120, corpus_id: str = ''):
+        """The words the material is made of, for the word-cloud picker.
 
         The counts say how many papers mention a word, which is what the
         bubble size shows. It is a measure of coverage, not of importance.
+
+        The material may be a Zotero collection, a corpus, or both: a
+        corpus narrows the papers, and a collection narrows them further.
         """
         papers = g.items()
         scope = collection_scope(collection)
         if scope is not None:
             papers = [p for p in papers if scope.intersection(p.get('collections', []))]
+        if corpus_id:
+            corpus = s.corpus(corpus_id)
+            if corpus is None:
+                raise HTTPException(404, '研究集合不存在。')
+            wanted = {str(member.get('zotero_key') or '') for member in (corpus.get('members') or [])}
+            wanted.discard('')
+            papers = [p for p in papers if p.get('key') in wanted]
+            if not papers:
+                raise HTTPException(404, '这个研究集合里没有可取词的文献。')
         result = words_module.term_cloud(papers, limit=max(1, min(int(limit or 120), 300)))
         result['collection'] = collection
+        result['corpus_id'] = corpus_id
         return result
 
     @app.get('/api/item-types')
@@ -959,6 +1084,21 @@ def create_app(gateway=None, analyzer=None, store=None):
 
     @app.post('/api/bridges')
     def save_bridge(body: dict = Body(default={})):
+        # Each side of a bridge may be a corpus. The keys stored are the
+        # actual papers, so a bridge does not depend on a collection that
+        # might be refreshed later.
+        for side in ('source', 'target'):
+            corpus_id = str(body.get('%s_corpus_id' % side) or '')
+            if not corpus_id:
+                continue
+            corpus = s.corpus(corpus_id)
+            if corpus is None:
+                raise HTTPException(404, '研究集合不存在。')
+            members = [str(member.get('zotero_key') or '')
+                       for member in (corpus.get('members') or [])]
+            members = [key for key in members if key]
+            existing = [str(key) for key in (body.get('%s_keys' % side) or [])]
+            body['%s_keys' % side] = list(dict.fromkeys(existing + members))
         try:
             payload = validate_bridge(body)
         except BridgeError as exc:

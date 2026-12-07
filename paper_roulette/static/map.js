@@ -12,6 +12,8 @@ const state = {
   selected: null, hovered: null,
   query: '', collection: '', cluster: '', year: '', onlyUnmapped: false,
   colorMode: 'cluster', view: null, dirty: true, filtered: [],
+  // The material the map covers. Empty means the whole library.
+  corpusId: '', corpusName: '', corpusSources: [],
 };
 const canvas = $('#canvas');
 const ctx = canvas.getContext('2d');
@@ -131,6 +133,9 @@ async function load(refresh) {
   const neighbors = $('#neighbors-select') ? Number($('#neighbors-select').value || 30) : 30;
   const query = new URLSearchParams({ k: String(k), method, cluster_mode: clusterMode,
                                      neighbors: String(neighbors) });
+  // The material the map covers. Without it the map is always the whole
+  // library, whatever the user chose.
+  if (state.corpusId) query.set('corpus_id', state.corpusId);
   if (refresh) query.set('refresh', 'true');
   const payload = await api('/api/map?' + query.toString());
   const settings = payload.settings || state.settings;
@@ -343,6 +348,26 @@ function renderQuality() {
   }
   const panel = document.getElementById('quality-panel');
   if (panel && warnings.length) panel.open = true;
+}
+
+function chooseCorpusForMap(){
+  if(!window.openCorpusPicker){ notice('材料选择器没有加载。'); return; }
+  window.openCorpusPicker({
+    sources: state.corpusSources||[],
+    name: state.corpusName||'',
+    onConfirm:result=>{
+      const corpus=result.corpus;
+      if(!corpus){ state.corpusId=''; state.corpusName=''; state.corpusSources=[]; }
+      else{
+        state.corpusId=corpus.corpus_id;
+        state.corpusName=corpus.name;
+        state.corpusSources=[{source_type:'corpus',source_id:corpus.corpus_id,label:corpus.name}];
+      }
+      const label=document.getElementById('corpus-label');
+      if(label) label.textContent=state.corpusName||'全库';
+      load(false);
+    },
+  });
 }
 
 function legendColors() {
