@@ -55,6 +55,25 @@ def zotero_data_dir() -> Path | None:
     return parent if (parent / "zotero.sqlite").exists() else None
 
 
+def _open_readable(db_path: Path):
+    """A connection that works while Zotero is running.
+
+    Zotero holds an exclusive lock in WAL mode, so a plain read-only
+    connection is refused with "database is locked" — and the reader used
+    to catch that and return nothing, which is why the abstracts were
+    empty whenever Zotero was open.
+
+    `immutable=1` skips the lock but ignores the WAL file, so when the
+    WAL holds changes the database is copied with the WAL's contents
+    included. This is the approach the CLI's own reader takes.
+    """
+    from .pdf_coverage import _open_readable as open_readable
+    connection, _temporary = open_readable(db_path)
+    if connection is None:
+        raise sqlite3.OperationalError("database is locked")
+    return connection
+
+
 class AbstractReader:
     """Abstracts, read from Zotero's database without writing to it."""
 
@@ -77,8 +96,7 @@ class AbstractReader:
             return {}
         wanted = set(keys) if keys is not None else None
         try:
-            connection = sqlite3.connect("file:%s?mode=ro" % str(self.data_dir / "zotero.sqlite").replace("\\", "/"),
-                                         uri=True)
+            connection = _open_readable(self.data_dir / "zotero.sqlite")
             connection.row_factory = sqlite3.Row
             try:
                 rows = connection.execute(

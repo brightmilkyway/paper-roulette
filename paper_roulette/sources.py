@@ -53,10 +53,17 @@ def _member(paper, provenance) -> CorpusMember:
         'metadata': bool(paper.get('title')),
         'abstract': bool((paper.get('abstract') or '').strip()),
         'vector': False,      # filled in by the caller that knows the index
-        'fulltext': False,    # only the PDF reader can say
+        # Full text: available, unavailable, or unknown. A bare False
+        # would say "there is none" about a library where most of it does.
+        'fulltext': paper.get('fulltext', 'unknown'),
         'year': paper.get('year'),
         'item_type': paper.get('item_type', ''),
         'journal': bool((paper.get('journal') or '').strip()),
+        # The venue's name, not only whether there is one: a filter by
+        # journal has nothing to match on otherwise.
+        'journal_name': str(paper.get('journal') or ''),
+        'authors': ' '.join(paper.get('authors') or []),
+        'abstract_text': str(paper.get('abstract') or ''),
         'tags': bool(paper.get('tags')),
     }
     return CorpusMember(

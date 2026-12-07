@@ -266,6 +266,20 @@ def summarize(members: dict, sources: list = None) -> dict:
     availability: dict = {}
     for member in members.values():
         for name, available in member.availability.items():
+            if name == 'fulltext':
+                # Three states: there is a PDF, there is not, or it was
+                # never checked. Counting "not checked" as "there is
+                # none" is how the number came to say zero.
+                slot = availability.setdefault(name, {'available': 0, 'unavailable': 0,
+                                                      'unknown': 0, 'yes': 0, 'no': 0})
+                state = str(available) if isinstance(available, str) else (
+                    'available' if available else 'unavailable')
+                slot[state] = slot.get(state, 0) + 1
+                if state == 'available':
+                    slot['yes'] += 1
+                elif state == 'unavailable':
+                    slot['no'] += 1
+                continue
             slot = availability.setdefault(name, {'yes': 0, 'no': 0})
             slot['yes' if available else 'no'] += 1
     return {'by_source': by_source, 'availability': availability,

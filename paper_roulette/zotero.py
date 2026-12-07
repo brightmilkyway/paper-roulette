@@ -312,6 +312,19 @@ class ZoteroGateway:
             self._cache.pop("items", None)
         self._disk.clear()
 
+    def pdf_states(self) -> dict:
+        """Which items have a PDF attachment.
+
+        Read from Zotero's own database, in one pass. Asking per item would
+        be one process per item.
+        """
+        from .pdf_coverage import PdfCoverage
+        reader = PdfCoverage()
+        try:
+            return reader.read()
+        except Exception:
+            return {}
+
     def items(self, refresh=False):
         def load():
             data = self._cli("get", "recent", "--limit", "1000")
@@ -333,7 +346,25 @@ class ZoteroGateway:
             return result
         scope = "%s/%s" % (self.library["type"], self.library["id"])
         papers = self._cached("items", refresh, load, disk_key=scope)
-        return self._with_abstracts(papers)
+        papers = self._with_abstracts(papers)
+        return self._with_fulltext(papers)
+
+    def _with_fulltext(self, papers: list) -> list:
+        """Say which papers have a PDF.
+
+        The state is added rather than replacing anything: a paper that
+        was not checked says so, which is different from saying it has
+        no full text.
+        """
+        states = self._cached("pdf_states", False, self.pdf_states,
+                              disk_key="pdf-states-%s" % self.library["type"])
+        from .pdf_coverage import AVAILABLE, UNAVAILABLE, UNKNOWN
+        for paper in papers:
+            state = states.get(paper.get('key'))
+            if state not in (AVAILABLE, UNAVAILABLE):
+                state = UNKNOWN
+            paper['fulltext'] = state
+        return papers
 
     def _with_abstracts(self, papers):
         """Fill in the abstracts the list command does not carry.
