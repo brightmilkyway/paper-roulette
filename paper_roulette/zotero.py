@@ -612,7 +612,12 @@ class ZoteroGateway:
                 # zero, so it is excluded from the comparison.
                 query_vector = matrix[[k for k in keys].index(seed_key)] if seed_key in keys else None
                 if query_vector is None:
-                    raise IntegrationError("种子条目不在当前文库的现存索引中。")
+                    # Not a service failure: it is a fact about this paper,
+                    # and the answer is to pick another or index it.
+                    raise IntegrationError(
+                        "这篇论文还不在语义索引里，无法用它做种子。"
+                        "可以在设置页更新语义索引，或换一篇。",
+                        "seed_not_indexed")
                 query_source = "existing_seed_embeddings"
             else:
                 query_vector, query_source = self._query_vector(query.strip())
@@ -632,15 +637,21 @@ class ZoteroGateway:
                 raise
             raise IntegrationError("语义比较不可用：%s" % str(exc)[:200]) from exc
 
-    def semantic_tails(self, query, tail=5, allowed_keys=None, limit=1000):
+    def semantic_tails(self, query, tail=5, allowed_keys=None, limit=1000, seed_key=''):
         """Score every candidate against a query and return both tails.
 
         The point is to draw from the extremes without always returning the
         extreme: the closest paper is the same one every time, which makes a
         search out of a discovery tool. A tail is a small band at each end of
         the distance ordering, and the draw picks from it.
+
+        The reference may be a seed paper instead of a phrase: the two
+        directions then mean "nearer to this paper" and "farther from it",
+        which is the same question with a paper as the subject.
         """
-        if not isinstance(query, str) or not query.strip() or len(query) > 20000:
+        if seed_key:
+            seed_key = _key(seed_key)
+        elif not isinstance(query, str) or not query.strip() or len(query) > 20000:
             raise IntegrationError("请先写下一个想法或词组。")
         if not isinstance(tail, int) or not 1 <= tail <= 200:
             raise IntegrationError("随机窗口须为 1–200。")
@@ -654,9 +665,27 @@ class ZoteroGateway:
         # are cached on disk and the query's own embedding in memory, so a
         # repeat question costs no network call and no index read.
         try:
-            keys, matrix, vector_source = self._item_vectors(allowed)
-            query_vector, query_source = self._query_vector(query.strip())
+            # The seed is read even when it is excluded: its vector is the
+            # reference, so it has to be among the ones read.
+            read_keys = list(allowed)
+            if seed_key and seed_key not in read_keys:
+                read_keys.append(seed_key)
+            keys, matrix, vector_source = self._item_vectors(read_keys)
+            if seed_key:
+                query_vector = (matrix[list(keys).index(seed_key)]
+                                if seed_key in keys else None)
+                if query_vector is None:
+                    raise IntegrationError(
+                        "这篇论文还不在语义索引里，无法用它做种子。"
+                        "可以在设置页更新语义索引，或换一篇。", "seed_not_indexed")
+                query_source = "existing_seed_embeddings"
+            else:
+                query_vector, query_source = self._query_vector(query.strip())
             rows = self._score_locally(matrix, keys, query_vector)
+            # The seed's distance to itself is zero, so it is not a
+            # candidate for its own neighbourhood.
+            if seed_key:
+                rows = [row for row in rows if row["key"] != seed_key]
             rows.sort(key=lambda row: (row["distance"], row["key"]))
             tail = int(max(1, min(tail, max(1, len(rows)))))
             return {"items": rows[:limit], "similar_tail": rows[:tail],

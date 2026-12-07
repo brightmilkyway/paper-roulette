@@ -149,7 +149,7 @@ def check_key(key):
 
 
 
-def cached_tails(app, gateway, query, tail, allowed, ttl=900.0):
+def cached_tails(app, gateway, query, tail, allowed, ttl=900.0, seed_key=''):
     """Score a query against the library, reusing a recent result.
 
     The full scan takes about twenty seconds because every chunk of every
@@ -158,15 +158,20 @@ def cached_tails(app, gateway, query, tail, allowed, ttl=900.0):
     candidate set.
     """
     import hashlib
+    # The seed is part of the question. With only the text in the key,
+    # every seed-based call would have shared one entry — and the text is
+    # empty when the reference is a seed.
     signature = hashlib.sha256(
-        (query + '|' + str(tail) + '|' + '|'.join(sorted(allowed))).encode()).hexdigest()
+        (seed_key + '|' + query + '|' + str(tail) + '|'
+         + '|'.join(sorted(allowed))).encode()).hexdigest()
     cache = app.state.semantic_cache
     now = time.monotonic()
     with app.state.lock:
         entry = cache.get(signature)
         if entry and now - entry[0] < ttl:
             return entry[1]
-    result = gateway.semantic_tails(query, tail=tail, allowed_keys=allowed)
+    result = gateway.semantic_tails(query, tail=tail, allowed_keys=allowed,
+                                    seed_key=seed_key)
     with app.state.lock:
         if len(cache) > 40:
             # Drop the oldest entries; the cache is a convenience, not a store.
@@ -174,6 +179,21 @@ def cached_tails(app, gateway, query, tail, allowed, ttl=900.0):
                 cache.pop(key, None)
         cache[signature] = (now, result)
     return result
+
+def candidate_keys(papers, params):
+    """The keys to compare against, with the seed kept in.
+
+    The seed's own vector is the reference, so it has to be among the ones
+    read, and it is usually excluded: the reader drew that paper and then
+    explored from it, and a draw is excluded for the rest of the round.
+    What drops it from the results is the comparison itself, so it cannot be
+    drawn as its own neighbour.
+    """
+    keys = [p['key'] for p in papers if p['key'] not in params.exclude]
+    if params.seed_key and params.seed_key not in keys:
+        keys.append(params.seed_key)
+    return keys
+
 
 def select_candidate(papers, params, seen, rng=secrets.SystemRandom()):
     wanted_types = [str(t).strip() for t in (getattr(params, 'item_types', None) or []) if str(t).strip()]
@@ -279,7 +299,14 @@ def create_app(gateway=None, analyzer=None, store=None):
     @app.exception_handler(AnalysisError)
     @app.exception_handler(journals.JournalError)
     async def integration_error(request, exc):
-        return JSONResponse({'detail': str(exc)}, 503)
+        #: Failures that are the request's own, rather than the
+        #: environment's. A 503 says "try again later", which is wrong
+        #: advice when the answer is "that paper is not here".
+        request_errors = {'invalid_key': 422, 'library_mismatch': 422,
+                          'not_found': 404, 'empty_library': 422,
+                          'seed_not_indexed': 422}
+        status = request_errors.get(getattr(exc, 'code', ''), 503)
+        return JSONResponse({'detail': str(exc)}, status)
 
     @app.get('/')
     def index():
@@ -349,8 +376,8 @@ def create_app(gateway=None, analyzer=None, store=None):
             raise HTTPException(422, '请先选择一个 Zotero 合集，或用材料选择器指定研究集合。')
         if params.mode == 'type' and not params.item_types:
             raise HTTPException(422, '请至少选择一种文献类型。')
-        if params.mode == 'extreme' and not params.query.strip():
-            raise HTTPException(422, '请先写下你的想法。')
+        if params.mode == 'extreme' and not params.query.strip() and not params.seed_key:
+            raise HTTPException(422, '请先写下你的想法，或指定一篇种子文献。')
         if params.mode == 'words' and not params.terms:
             raise HTTPException(422, '请至少点选一个词。')
         if params.mode == 'extreme' and params.extreme not in ('similar', 'dissimilar'):
@@ -386,7 +413,7 @@ def create_app(gateway=None, analyzer=None, store=None):
                     raise HTTPException(422, '关联抽取需要指定种子文献。')
                 if params.seed_key:
                     check_key(params.seed_key)
-                allowed = [p['key'] for p in papers if p['key'] not in params.exclude and p['key'] != params.seed_key]
+                allowed = candidate_keys(papers, params)
                 # Request the complete filtered population, not a nearest-neighbour top-k.
                 detail = g.semantic(query='' if params.seed_key else params.query, seed_key=params.seed_key, min_distance=params.min_distance, max_distance=params.max_distance, limit=max(1, len(allowed)), allowed_keys=allowed)
                 distances = {x['key']: x['distance'] for x in detail.get('items', [])}
@@ -396,13 +423,20 @@ def create_app(gateway=None, analyzer=None, store=None):
                 # ones farthest from it, each drawn from a small window at its
                 # end so the draw stays a chance encounter rather than a
                 # lookup for the single nearest paper.
-                allowed = [p['key'] for p in papers if p['key'] not in params.exclude]
+                allowed = candidate_keys(papers, params)
                 if not allowed:
                     raise HTTPException(404, '当前范围没有可抽取的文献。')
                 try:
                     detail = cached_tails(app, g, params.query, params.tail, allowed,
-                                          app.state.semantic_cache_ttl)
+                                          app.state.semantic_cache_ttl,
+                                          seed_key=params.seed_key)
                 except IntegrationError as exc:
+                    # A coded error says something about the request, and the
+                    # handler maps it by code. Wrapping it here turned "this
+                    # paper is not indexed" into "the comparison is
+                    # unavailable".
+                    if getattr(exc, 'code', ''):
+                        raise
                     raise HTTPException(503, f'语义比较不可用：{exc}')
                 tail_key = 'similar_tail' if params.extreme == 'similar' else 'dissimilar_tail'
                 window = detail.get(tail_key) or []
@@ -423,7 +457,7 @@ def create_app(gateway=None, analyzer=None, store=None):
             elif params.mode == 'words':
                 # The words picked from the cloud become one query. More words
                 # make the query more specific and the draw more concentrated.
-                allowed = [p['key'] for p in papers if p['key'] not in params.exclude]
+                allowed = candidate_keys(papers, params)
                 if not allowed:
                     raise HTTPException(404, '当前范围没有可抽取的文献。')
                 query = ' '.join(dict.fromkeys(str(t).strip() for t in params.terms if str(t).strip()))
@@ -431,6 +465,12 @@ def create_app(gateway=None, analyzer=None, store=None):
                     detail = cached_tails(app, g, query, params.tail, allowed,
                                           app.state.semantic_cache_ttl)
                 except IntegrationError as exc:
+                    # A coded error says something about the request, and the
+                    # handler maps it by code. Wrapping it here turned "this
+                    # paper is not indexed" into "the comparison is
+                    # unavailable".
+                    if getattr(exc, 'code', ''):
+                        raise
                     raise HTTPException(503, f'语义比较不可用：{exc}')
                 window = detail.get('similar_tail') or []
                 if not window:

@@ -477,6 +477,8 @@ class DemoGateway:
         if seed_key and seed_key not in library_keys:
             raise IntegrationError("种子条目不在当前文库。")
         allowed = library_keys if allowed_keys is None else {str(k) for k in allowed_keys}
+        if seed_key and seed_key not in allowed:
+            allowed.add(seed_key)
         if allowed - library_keys:
             raise IntegrationError("候选 key 不在当前文库，已拒绝跨库混用。", "library_mismatch")
         anchor = seed_key or query.strip()
@@ -504,7 +506,7 @@ class DemoGateway:
         }
 
     def semantic_tails(self, query: str, tail: int = 5, allowed_keys: list | None = None,
-                       limit: int = 1000) -> dict:
+                       limit: int = 1000, seed_key: str = '') -> dict:
         """Both ends of the distance ordering, for the demo library.
 
         Without this the "similar and dissimilar" draw fails in demo mode,
@@ -512,18 +514,27 @@ class DemoGateway:
         the same deterministic hash the demo's other semantic search uses, so
         they are reproducible and clearly labelled as synthetic.
         """
-        if not isinstance(query, str) or not query.strip() or len(query) > 20000:
+        seed_key = str(seed_key or "")
+        if seed_key:
+            pass  # the reference is the paper, so a query is not required
+        elif not isinstance(query, str) or not query.strip() or len(query) > 20000:
             raise IntegrationError("请先写下一个想法或词组。")
         library_keys = {paper["key"] for paper in DEMO_PAPERS}
         allowed = library_keys if allowed_keys is None else {str(k) for k in allowed_keys}
         if allowed - library_keys:
             raise IntegrationError("候选 key 不在当前文库，已拒绝跨库混用。", "library_mismatch")
-        anchor = query.strip()
+        # The reference is the seed when there is one, and the seed is not
+        # a neighbour of itself.
+        anchor = seed_key or query.strip()
         scored = []
         for key in sorted(allowed):
+            if seed_key and key == seed_key:
+                continue
             distance = 0.05 + 0.90 * _stable_unit(f"{anchor}|{key}")
             scored.append({"key": key, "distance": round(distance, 6)})
         scored.sort(key=lambda row: (row["distance"], row["key"]))
+        if not scored:
+            raise IntegrationError("当前范围内没有可比较的文献。")
         size = int(max(1, min(int(tail), max(1, len(scored)))))
         return {
             "items": scored[:max(1, min(int(limit), len(scored)))],

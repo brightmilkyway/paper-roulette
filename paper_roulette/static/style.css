@@ -42,11 +42,10 @@
 .picker-empty{padding:10px 12px;font-size:12px}
 .picker-status{margin:5px 0 0;font-size:10.5px}
 
-/* Word cloud: the bubbles are a search entry, not a chart. */
-.word-cloud{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:baseline;max-height:260px;overflow-y:auto;padding:12px 4px;background:#fbfcf7;border:1px solid var(--line);border-radius:8px}
-.word-bubble{border:0;background:none;padding:2px 5px;border-radius:7px;cursor:pointer;color:#5c7355;line-height:1.35;transition:background .12s,color .12s;font-family:Georgia,'Noto Serif SC',serif}
-.word-bubble:hover{background:#eef2e3;color:#33452f}
-.word-bubble.picked{background:#456b4a;color:#f4f6ef}
+/* Word cloud: the words are placed by the library, so the container is
+   a canvas for absolutely positioned spans rather than a flex row. The
+   rules for it live with the rest of the cloud styling. */
+.word-picked{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:6px}
 .word-picked{margin:10px 0 2px;display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .word-picked .chip{display:inline-flex;align-items:center;gap:4px}
 .word-picked .chip button{border:0;background:none;cursor:pointer;color:#6c7d65;font-size:13px;padding:0 2px;line-height:1}
@@ -113,3 +112,18 @@
 .word-cloud .word-bubble{cursor:pointer;transition:color .12s;user-select:none;line-height:1.1;white-space:nowrap}
 .word-cloud .word-bubble:hover{color:#2f4a1e}
 .word-cloud .word-bubble.picked{color:#2f4a1e;font-weight:700}
+
+/* --- the three entrances -------------------------------------------------- */
+.entrance-tabs button{font-weight:600}
+.entrance-tabs button.active{background:var(--ink);color:#fff}
+.word-drawer{margin:10px 0 4px;border:1px dashed #cfd8bd;border-radius:8px;padding:8px 12px;background:#fafbf7}
+.word-drawer>summary{cursor:pointer;font-size:12px;color:#5c6749;list-style:none}
+.word-drawer>summary::-webkit-details-marker{display:none}
+.word-drawer>summary::before{content:'▸ ';font-size:10px}
+.word-drawer[open]>summary::before{content:'▾ '}
+.word-drawer[open]>summary{margin-bottom:6px}
+.workspace-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin-top:10px}
+.workspace-card{display:grid;gap:3px;padding:14px 16px;border:1px solid #e2e6da;border-radius:10px;background:#fff;text-decoration:none;color:inherit;transition:border-color .12s,transform .12s}
+.workspace-card:hover{border-color:#b9c4a4;transform:translateY(-1px)}
+.workspace-card strong{font-size:14px}
+.workspace-card span{font-size:12px;color:#6b7359}

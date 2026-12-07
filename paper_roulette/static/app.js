@@ -2,7 +2,11 @@
 const $ = (s, root=document) => root.querySelector(s);
 const $$ = (s, root=document) => [...root.querySelectorAll(s)];
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const state = {token:'',ai:{},papers:[],collections:[],basket:new Map(),current:null,mode:'random',excluded:[],feedback:{},jobs:new Set(),external:[],page:'discovery',batchCorpusId:'',batchCorpusName:'',batchCorpusKeys:[]};
+const state = {token:'',ai:{},papers:[],collections:[],basket:new Map(),current:null,mode:'random',
+  entrance:'chance',ordering:'random',ideaDirection:'similar',paperDirection:'near',
+  ideaText:'',seedKey:'',distanceMin:.8,distanceMax:2,tail:5,
+  excluded:[],feedback:{},jobs:new Set(),external:[],page:'discovery',
+  batchCorpusId:'',batchCorpusName:'',batchCorpusKeys:[]};
 function notice(text,error=false){const n=$('#notice');n.textContent=text;n.classList.toggle('error',error);n.hidden=!text;}
 async function api(path, body, method){const response=await fetch('/api'+path,{method:method||(body===undefined?'GET':'POST'),headers:{'Content-Type':'application/json','X-Paper-Token':state.token},...(body!==undefined?{body:JSON.stringify(body)}:{})});let data;try{data=await response.json()}catch{throw Error('服务器没有返回有效数据，请查看启动窗口。')}if(!response.ok)throw Error(typeof data.detail==='string'?data.detail:JSON.stringify(data.detail));return data;}
 function action(fn){return async event=>{try{await fn(event)}catch(error){notice(error.message,true)}}}
@@ -14,7 +18,9 @@ function bindCards(root=document){$$('[data-open]',root).forEach(b=>b.onclick=ac
 function addBasket(p){state.basket.set(p.key,p);$('#basket-count').textContent=state.basket.size;notice(`已加入速刷集合，共 ${state.basket.size} 篇。`)}
 async function loadLibrary(refresh=false){const [lib,cols]=await Promise.all([api('/library?limit=2000'+(refresh?'&refresh=true':'')),api('/collections')]);state.papers=lib.items;state.collections=cols.collections;return lib}
 function changePage(page){state.page=page;$$('nav a').forEach(a=>a.classList.toggle('active',a.dataset.page===page));const names={discovery:'发现',explorer:'论文探索',batch:'批量速刷',discoveries:'我的发现',journals:'期刊动态',bridges:'跨界假设',settings:'设置',corpora:'研究集合'};$('#breadcrumb').textContent='探索空间 / '+(names[page]||'发现');}
-async function route(){const page=(location.hash||'#discovery').slice(1).split('/')[0];changePage(page);notice('');if(page==='explorer')return renderExplorer();if(page==='batch')return renderBatch();if(page==='discoveries')return renderDiscoveries();if(page==='bridges')return renderBridges();if(page==='journals')return renderJournals();if(page==='settings')return renderSettings();if(page==='corpora')return renderCorpusStudio();return renderDiscovery()}
+function hashQuery(){const raw=(location.hash||'').slice(1);const q=raw.split('?')[1]||'';return new URLSearchParams(q);}
+function setHashQuery(params){const raw=(location.hash||'#discovery').slice(1).split('?')[0];const query=params.toString();const next='#'+raw+(query?'?'+query:'');if(location.hash!==next)history.replaceState(null,'',next);}
+async function route(){const page=(location.hash||'#discovery').slice(1).split('/')[0].split('?')[0];changePage(page);notice('');if(page==='explorer')return renderExplorer();if(page==='batch')return renderBatch();if(page==='discoveries')return renderDiscoveries();if(page==='bridges')return renderBridges();if(page==='journals')return renderJournals();if(page==='settings')return renderSettings();if(page==='corpora')return renderCorpusStudio();return renderDiscovery()}
 async function renderSettings(){
   const data=await api('/settings');
   const sourceName={env:'环境变量',settings:'本页设置',default:'默认值'};
@@ -29,7 +35,10 @@ async function renderSettings(){
   $('#content').innerHTML=intro('SETTINGS','设置','这些是工具运行需要知道的东西。每个值后面写着它现在是从哪来的——环境变量、这一页，还是默认值。')
     +`<p class="helper">设置在 <span class="mono">${esc(data.path)}</span>${data.exists?'':'（还没有这个文件，保存后才会创建）'}。环境变量优先于这一页，所以命令行上临时指定的值不会被这里覆盖。</p>`
     +data.groups.map(group).join('')
-    +`<section class="box"><div class="actions"><button id="save-settings" class="primary">保存设置</button><button id="test-settings" class="secondary">测试 AI 连接</button><button id="reload-settings" class="link-button">放弃改动</button></div><p class="helper" id="settings-status"></p></section>`;
+    +`<section class="box"><div class="actions"><button id="save-settings" class="primary">保存设置</button><button id="test-settings" class="secondary">测试 AI 连接</button><button id="reload-settings" class="link-button">放弃改动</button></div><p class="helper" id="settings-status"></p></section>`
+    // Index maintenance lives here rather than on the home page: it is
+    // something you come and do, not something to start an exploration with.
+    +`<section class="box index-card" id="index-card"><div><span class="section-kicker">SEMANTIC INDEX</span><h2>语义索引</h2><p class="helper" id="index-info">正在读取索引状态…</p></div><div class="actions"><button id="index-update" class="secondary">更新索引</button><button id="index-rebuild" class="link-button">整库重建（很慢）</button></div></section>`;
   $('#save-settings').onclick=action(async()=>{
     const values={};
     $$('[data-setting]').forEach(input=>{
@@ -49,6 +58,7 @@ async function renderSettings(){
     status.textContent=result.message;
     notice(result.message,!result.ok);
   });
+  bindIndexCard();
   $('#reload-settings').onclick=action(renderSettings);
 }
 async function renderCorpusStudio(){
@@ -139,7 +149,10 @@ const CAPABILITY_NAMES = {metadata:'题录',abstract:'摘要',vector:'向量',fu
 // matters and the second is not shown again.
 const CAPABILITY_HIDDEN = ['journal_name','abstract_text'];
 function capabilityLabel(name){return CAPABILITY_NAMES[name]||name;}
-async function renderDiscovery(){$('#content').replaceChildren($('#discovery-template').content.cloneNode(true));$('#today').textContent=new Intl.DateTimeFormat('zh-CN',{month:'long',day:'numeric',weekday:'long'}).format(new Date());$('#library-total').textContent=state.papers.length;$$('[data-mode]').forEach(b=>b.onclick=()=>{state.mode=b.dataset.mode;$$('[data-mode]').forEach(x=>x.classList.toggle('active',x===b));renderMode()});renderMode();bindIndexCard();$('#draw').onclick=action(drawPaper);const discoveries=await api('/discoveries');const keys=[...new Set(discoveries.history.filter(h=>h.kind==='draw').map(h=>h.paper_key))].slice(0,3);const papers=keys.map(k=>state.papers.find(p=>p.key===k)).filter(Boolean);$('#recent-papers').innerHTML=papers.length?papers.map(card).join(''):empty('还没有偶遇记录。抽一篇论文，让探索开始。');bindCards($('#recent-papers'));}
+async function renderDiscovery(){$('#content').replaceChildren($('#discovery-template').content.cloneNode(true));$('#today').textContent=new Intl.DateTimeFormat('zh-CN',{month:'long',day:'numeric',weekday:'long'}).format(new Date());$('#library-total').textContent=state.papers.length;$$('[data-entrance]').forEach(b=>b.onclick=()=>{state.entrance=b.dataset.entrance;$$('[data-entrance]').forEach(x=>x.classList.toggle('active',x===b));renderMode();rememberEntrance()});restoreEntrance();renderMode();$('#draw').onclick=action(drawPaper);const discoveries=await api('/discoveries');
+// One recent encounter, not three: the home page is for starting, and the
+// record of what happened belongs in My Discoveries.
+const keys=[...new Set(discoveries.history.filter(h=>h.kind==='draw').map(h=>h.paper_key))].slice(0,1);const papers=keys.map(k=>state.papers.find(p=>p.key===k)).filter(Boolean);$('#recent-papers').innerHTML=papers.length?papers.map(card).join(''):empty('还没有偶遇记录。抽一篇论文，让探索开始。');bindCards($('#recent-papers'));}
 async function loadIndexInfo(){const info=$('#index-info');if(!info)return;try{const s=await api('/index/status');if(!s.available){info.textContent='索引状态不可用：'+(s.error||'未知原因');return}const parts=[(s.documents||'?')+' 个文本块','模型 '+(s.model||'?')];if(s.last_update)parts.push('上次更新 '+String(s.last_update).slice(0,19).replace('T',' '));if(s.running)parts.push('有更新正在进行');info.innerHTML=esc(parts.join(' · '))+'<br><span class="coverage">新入库的文献需更新索引后才能被语义检索召回；更新只处理新增与变更的条目。</span>'}catch(e){info.textContent='读取索引状态失败：'+e.message}}
 function bindIndexCard(){loadIndexInfo();const run=async force=>{if(!confirm(force?'整库重建会重新嵌入全部条目，非常慢（可能 20 分钟以上）并消耗嵌入额度。确定继续？':'将更新语义索引（只处理新增与变更的条目）。确定继续？'))return;const r=await api('/index/update',{confirm:true,force});notice('索引更新已开始，进度显示在卡片里。');watchJob(r.job_id,'#index-info','#index-info')};const u=$('#index-update'),b=$('#index-rebuild');if(u)u.onclick=action(()=>run(false));if(b)b.onclick=action(()=>run(true))}
 function typePicker(rows, selected){
@@ -245,45 +258,297 @@ function paperOptions(papers, currentKey) {
   })).sort((a, b) => a.label.localeCompare(b.label, 'zh'));
 }
 
-function renderMode(){const mode=state.mode;$$('[data-mode]').forEach(b=>b.classList.toggle('active',b.dataset.mode===mode));let fields='';if(mode!=='random'&&mode!=='forgotten')fields+=`<label class="field">抽取范围<span class="picker-trigger"><button type="button" id="draw-range-button" class="link-button">${state.rangeLabel||'选择材料范围'}</button><select id="draw-collection">${collectionOptions()}</select></span></label>`;if(mode==='type')fields+=`<div class="field"><span class="field-label">文献类型</span><div id="type-picker-host">正在读取类型分布…</div></div>`;
-if(mode==='extreme')fields+=`<div class="field"><span class="field-label">你的想法</span><input id="draw-idea" type="text" placeholder="写下一个念头、问题或主题，比如：读者如何判断一段文字是谁写的"></div><div class="fields-row"><label class="field small">取哪一端<select id="draw-extreme"><option value="similar">最接近的一端</option><option value="dissimilar">最远离的一端</option></select></label><label class="field small">随机窗口<input id="draw-tail" type="number" value="5" min="1" max="100"></label></div><p class="helper">从最近或最远的一小段里随机取一篇，而不是每次都取那唯一最近的一篇——遇见，不是检索。距离是向量空间里的几何事实。</p>`;
-if(mode==='words')fields+=`<div class="field"><span class="field-label">点选几个词</span><div id="word-cloud-host"><p class="helper">正在读取词汇…</p></div><div id="word-picked" class="word-picked"></div><div class="fields-row"><label class="field small">随机窗口<input id="draw-tail" type="number" value="5" min="1" max="100"></label></div><p class="helper">词越大，说明它在越多篇文献里出现过。点选的词会合成一次检索，词越多结果越集中。</p>`;if(mode==='distant'||mode==='related'){fields+=`<div class="fields-row">${mode==='distant'?'<label class="field">当前研究主题<input id="draw-query" type="text" placeholder="如：计算文学中的人物关系"></label>':''}<label class="field">种子文献${mode==='distant'?'（选填，优先使用已有向量）':''}<div id="draw-seed-picker" class="picker-host"></div></label></div><div class="fields-row"><label class="field small">最小余弦距离<input id="distance-min" type="number" value="${mode==='distant'?'.8':'0'}" min="0" max="2" step=".05"></label><label class="field small">最大余弦距离<input id="distance-max" type="number" value="${mode==='distant'?'2':'.8'}" min="0" max="2" step=".05"></label></div><p class="helper">距离越大，语义越远。只在现有索引覆盖的文献中筛选，再随机抽取；数值不是跨学科程度的保证。</p>`}$('#mode-fields').innerHTML=fields;
-if(mode==='distant'||mode==='related'){
-  const host=$('#draw-seed-picker');
-  if(host&&!host.getValue)paperPicker(host,paperOptions(state.papers,state.current?.key),
-    {value:state.current?.key||'',placeholder:'输入标题、作者或年份来搜索…'});
-}
-if(mode==='extreme'&&$('#draw-idea'))$('#draw-idea').focus();
-const rangeButton=$('#draw-range-button');
-if(rangeButton)rangeButton.onclick=()=>openCorpusPicker({
-  sources:state.rangeSources||[],
-  name:state.rangeLabel||'',
-  onConfirm:result=>{
-    // The picker always returns a corpus — saved or temporary — so the
-    // range is named by its id. Before, a combination used directly left
-    // `rangeCorpusId` empty and the draw fell back to the whole library.
-    state.rangeSources=result.corpus?[{source_type:'corpus',source_id:result.corpus.corpus_id,label:result.corpus.name}]:[];
-    state.rangeCorpusId=result.corpus?result.corpus.corpus_id:'';
-    state.rangeLabel=result.corpus?result.corpus.name:('临时组合（'+(result.keys||[]).length+' 篇）');
-    state.rangeKeys=result.keys||[];
-    renderMode();
-  },
-});
-if(mode==='words')loadWordCloud();
+/* ------------------------------------------------------------- entrances */
 
-if(mode==='type'){const collection=$('#draw-collection')?.value||'';loadTypeCounts(collection).then(rows=>{const host=$('#type-picker-host');if(!host)return;const selected=$$('#type-picker-host input[type=checkbox]:checked').map(i=>i.dataset.type);host.innerHTML=typePicker(rows,selected);$$('#type-picker-host input[type=checkbox]').forEach(box=>box.onchange=()=>{const count=$$('#type-picker-host input[type=checkbox]:checked').length;const total=$$('#type-picker-host input[type=checkbox]').length;$('#draw-explanation').textContent=count?('已选 '+count+' 种类型，共 '+count+' 类文献参与抽取。'):'请至少选择一种文献类型。';});});}$('#draw-explanation').textContent={
-    forgotten:'优先遇见本工具中尚未访问的文献，之后抽取最早访问的一组。',
-    collection:'从所选 Zotero 合集的完整候选集中等概率抽取。',
-    random:'在完整候选集中等概率抽取，每篇文献机会相同。',
-    type:'在所选文献类型中等概率抽取，每篇文献机会相同。',
-    extreme:'把你的想法与全库比较，从最近或最远的一小段里随机取一篇。「远」指在这个向量空间里离得远，不等于「不相关」。',
-    words:'用点选的词组成一次检索，从最相近的一小段里随机取一篇。',
-    distant:'先按真实语义距离筛选，再在候选集中等概率抽取。',
-    related:'以指定论文为种子，在它的语义邻居里随机抽取。',
-  }[mode]||'在完整候选集中等概率抽取，每篇文献机会相同。';}
-async function drawPaper(){const b=$('#draw');b.disabled=true;b.innerHTML='<span class="spinner"></span> 正在抽取';try{const body={mode:state.mode,collection:$('#draw-collection')?.value||'',corpus_id:state.rangeCorpusId||'',extreme:$('#draw-extreme')?.value||'similar',tail:Number($('#draw-tail')?.value||5),terms:state.pickedTerms||[],extreme:$('#draw-extreme')?.value||'similar',tail:Number($('#draw-tail')?.value||5),terms:state.pickedTerms||[],item_types:$$('#type-picker-host input[type=checkbox]:checked').map(i=>i.dataset.type),query:($('#draw-idea')?.value||$('#draw-query')?.value||''),seed_key:$('#draw-seed-picker')?.getValue?$('#draw-seed-picker').getValue():'',min_distance:Number($('#distance-min')?.value||0),max_distance:Number($('#distance-max')?.value||2),exclude:state.excluded,articles_only:$('#articles-only').checked};const result=await api('/draw',body);state.current=result.paper;state.feedback=result.feedback;state.excluded.push(result.paper.key);const distanceNote=(typeof result.paper.distance==='number')
-    ? `<span class="helper">余弦距离 ${result.paper.distance.toFixed(4)}${result.semantic&&Number.isFinite(result.semantic.closest_distance)?`（全库最近 ${result.semantic.closest_distance.toFixed(4)}，最远 ${result.semantic.farthest_distance.toFixed(4)}）`:''}</span>`:'';
-$('#draw-result').innerHTML=`<div class="section-row"><div><span class="section-kicker">YOUR NEXT ENCOUNTER</span><h2>这一次，遇见它</h2></div><span class="helper">从 ${result.candidates} 篇候选中随机抽取</span>${distanceNote}</div><div class="result-highlight">${card(result.paper)}</div><div class="actions"><button id="skip-paper" class="secondary">跳过，再抽一篇</button><button id="reset-round" class="link-button">清空本轮排除记录</button></div>`;bindCards($('#draw-result'));$('#skip-paper').onclick=action(async()=>{await api('/papers/'+state.current.key+'/skip',{});await drawPaper()});$('#reset-round').onclick=()=>{state.excluded=[];notice('本轮排除记录已清空。')};if(result.semantic?.warnings?.length)notice(result.semantic.warnings.join('\n'));}finally{b.disabled=false;b.innerHTML='✳ 抽一篇论文 <span>↗</span>'}}
+// The three ways in. Each one asks the question the user can actually
+// answer — whether they have a question yet, and whether they have a paper
+// — instead of asking which mechanism they want.
+const ENTRANCES = {
+  chance: {label: '随手遇见', hint: '在完整候选集中等概率抽取，每篇文献机会相同。'},
+  idea: {label: '从一个想法开始', hint: '把你的想法与全库比较，在最近或最远的一小段里随机取一篇。'},
+  paper: {label: '从一篇论文开始', hint: '以这篇为种子，在它的语义邻居里随机抽取。'},
+};
+
+function materialField(label) {
+  // One material picker for all three entrances (ADR-009). It carries
+  // scope and filters together: the filters are the collection's rules,
+  // and a draw from a collection is a draw from what those rules select.
+  return `<label class="field">${esc(label)}<span class="picker-trigger">
+      <button type="button" id="draw-range-button" class="link-button">${esc(state.rangeLabel || '全部 Zotero 合集')}</button></span></label>`;
+}
+
+function bindMaterialField() {
+  const button = $('#draw-range-button');
+  if (!button) return;
+  button.onclick = () => openCorpusPicker({
+    sources: state.rangeSources || [],
+    name: state.rangeLabel || '',
+    onConfirm: result => {
+      // The picker always returns a corpus — saved or temporary — so the
+      // range is named by its id. A combination used directly used to
+      // leave `rangeCorpusId` empty and the draw fell back to the whole
+      // library.
+      state.rangeSources = result.corpus ? [{source_type: 'corpus', source_id: result.corpus.corpus_id, label: result.corpus.name}] : [];
+      state.rangeCorpusId = result.corpus ? result.corpus.corpus_id : '';
+      state.rangeLabel = result.corpus ? result.corpus.name : '全部 Zotero 合集';
+      state.rangeKeys = result.keys || [];
+      rememberEntrance();
+      renderMode();
+    },
+  });
+}
+
+function renderMode() {
+  const entrance = state.entrance;
+  $$('[data-entrance]').forEach(b => b.classList.toggle('active', b.dataset.entrance === entrance));
+  let fields = '';
+
+  if (entrance === 'chance') {
+    fields += materialField('材料与筛选');
+    fields += `<p class="helper">材料选择器里可以按年份、类型、刊物、关键词筛选；筛选条件属于这份材料，会被记下来。</p>`;
+    fields += `<div class="fields-row"><label class="field small">抽取顺序<select id="draw-ordering">
+        <option value="random"${state.ordering === 'random' ? ' selected' : ''}>随机</option>
+        <option value="forgotten"${state.ordering === 'forgotten' ? ' selected' : ''}>优先没读过的</option>
+      </select></label></div>`;
+    fields += `<p class="helper" id="ordering-note">${state.ordering === 'forgotten'
+      ? '优先遇见本工具里还没访问过的文献，都读过时抽取最早访问的一组。'
+      : '在候选集中等概率抽取，每篇文献机会相同。'}</p>`;
+  }
+
+  if (entrance === 'idea') {
+    fields += materialField('材料范围（可选）');
+    fields += `<div class="field"><span class="field-label">你的想法</span>
+      <input id="draw-idea" type="text" value="${esc(state.ideaText || '')}"
+        placeholder="写下一个念头、问题或主题，比如：读者如何判断一段文字是谁写的"></div>`;
+    fields += `<details class="word-drawer"${state.wordDrawerOpen ? ' open' : ''}>
+      <summary>从词云选词来代替这句话</summary>
+      <div id="word-cloud-host"><p class="helper">展开后读取这组材料里的词。</p></div>
+      <div id="word-picked" class="word-picked"></div>
+    </details>`;
+    fields += `<div class="fields-row">
+      <label class="field small">探索方向<select id="draw-idea-direction">
+        <option value="similar"${state.ideaDirection === 'similar' ? ' selected' : ''}>找相近的</option>
+        <option value="dissimilar"${state.ideaDirection === 'dissimilar' ? ' selected' : ''}>找遥远的</option>
+        <option value="range"${state.ideaDirection === 'range' ? ' selected' : ''}>自定义距离区间</option>
+      </select></label>
+      <label class="field small">随机窗口<input id="draw-tail" type="number" value="${state.tail}" min="1" max="100"></label>
+    </div>`;
+    fields += `<div class="fields-row" id="idea-range-fields"${state.ideaDirection === 'range' ? '' : ' hidden'}>
+      <label class="field small">最小余弦距离<input id="distance-min" type="number" value="${state.distanceMin}" min="0" max="2" step=".05"></label>
+      <label class="field small">最大余弦距离<input id="distance-max" type="number" value="${state.distanceMax}" min="0" max="2" step=".05"></label>
+    </div>`;
+    fields += `<p class="helper">从最近或最远的一小段里随机取一篇，而不是每次都取那唯一最近的一篇。距离是向量空间里的几何事实；数值不是跨学科程度的保证。</p>`;
+  }
+
+  if (entrance === 'paper') {
+    fields += `<label class="field">种子文献<div id="draw-seed-picker" class="picker-host"></div></label>`;
+    fields += materialField('材料范围（可选）');
+    fields += `<div class="fields-row">
+      <label class="field small">探索方向<select id="draw-paper-direction">
+        <option value="near"${state.paperDirection === 'near' ? ' selected' : ''}>找相似的</option>
+        <option value="far"${state.paperDirection === 'far' ? ' selected' : ''}>找更远的</option>
+        <option value="range"${state.paperDirection === 'range' ? ' selected' : ''}>自定义距离区间</option>
+      </select></label>
+      <label class="field small">随机窗口<input id="draw-tail" type="number" value="${state.tail}" min="1" max="100"></label>
+    </div>`;
+    fields += `<div class="fields-row" id="paper-range-fields"${state.paperDirection === 'range' ? '' : ' hidden'}>
+      <label class="field small">最小余弦距离<input id="distance-min" type="number" value="${state.distanceMin}" min="0" max="2" step=".05"></label>
+      <label class="field small">最大余弦距离<input id="distance-max" type="number" value="${state.distanceMax}" min="0" max="2" step=".05"></label>
+    </div>`;
+    fields += `<p class="helper">种子附近随机，而不是取那唯一最近的一篇。</p>`;
+  }
+
+  $('#mode-fields').innerHTML = fields;
+
+  if (entrance === 'paper') {
+    const host = $('#draw-seed-picker');
+    if (host && !host.getValue) {
+      paperPicker(host, paperOptions(state.papers, state.seedKey || state.current?.key),
+        {value: state.seedKey || state.current?.key || '', placeholder: '输入标题、作者或年份来搜索…',
+         onChange: key => { state.seedKey = key; rememberEntrance(); }});
+    }
+    if (!state.seedKey && state.current?.key) state.seedKey = state.current.key;
+  }
+  if (entrance === 'idea' && $('#draw-idea')) $('#draw-idea').focus();
+  bindMaterialField();
+
+  const ordering = $('#draw-ordering');
+  if (ordering) ordering.onchange = () => {
+    state.ordering = ordering.value;
+    const note = $('#ordering-note');
+    if (note) note.textContent = state.ordering === 'forgotten'
+      ? '优先遇见本工具里还没访问过的文献，都读过时抽取最早访问的一组。'
+      : '在候选集中等概率抽取，每篇文献机会相同。';
+    rememberEntrance();
+  };
+  const ideaDirection = $('#draw-idea-direction');
+  if (ideaDirection) ideaDirection.onchange = () => {
+    state.ideaDirection = ideaDirection.value;
+    const range = $('#idea-range-fields');
+    if (range) range.hidden = state.ideaDirection !== 'range';
+    rememberEntrance();
+  };
+  const paperDirection = $('#draw-paper-direction');
+  if (paperDirection) paperDirection.onchange = () => {
+    state.paperDirection = paperDirection.value;
+    const range = $('#paper-range-fields');
+    if (range) range.hidden = state.paperDirection !== 'range';
+    rememberEntrance();
+  };
+  const drawer = $('.word-drawer');
+  if (drawer) drawer.ontoggle = () => {
+    state.wordDrawerOpen = drawer.open;
+    if (drawer.open) loadWordCloud();
+  };
+  if (drawer && drawer.open) loadWordCloud();
+
+  $('#draw-explanation').textContent = {
+    chance: state.ordering === 'forgotten'
+      ? '优先遇见还没读过的文献，都读过时抽取最早访问的一组。'
+      : '在完整候选集中等概率抽取，每篇文献机会相同。',
+    idea: state.ideaDirection === 'range'
+      ? '先按真实语义距离筛选，再在候选集中等概率抽取。'
+      : (state.ideaDirection === 'dissimilar'
+        ? '把想法与全库比较，从最远的一小段里随机取一篇。「远」指在这个向量空间里离得远，不等于「不相关」。'
+        : '把想法与全库比较，从最近的一小段里随机取一篇。'),
+    paper: state.paperDirection === 'range'
+      ? '以这篇为种子，按距离区间筛选后随机抽取。'
+      : (state.paperDirection === 'far'
+        ? '以这篇为种子，从离它最远的一小段里随机取一篇——不是取最远的那一篇。'
+        : '以这篇为种子，从离它最近的一小段里随机取一篇——不是取最近的那一篇。'),
+  }[entrance] || '';
+}
+
+/* ------------------------------------------------- the exploration in the URL */
+
+// ADR-013: an exploration should be reproducible from its link. The
+// entrance and its inputs go in the hash, so a link reproduces the setup
+// — the draw itself is random, and the point is that it stays random.
+function rememberEntrance() {
+  const params = new URLSearchParams();
+  params.set('e', state.entrance);
+  if (state.rangeCorpusId) params.set('corpus', state.rangeCorpusId);
+  if (state.rangeLabel) params.set('material', state.rangeLabel);
+  if (state.entrance === 'chance' && state.ordering !== 'random') params.set('order', state.ordering);
+  if (state.entrance === 'idea') {
+    if (state.ideaText) params.set('q', state.ideaText);
+    if (state.ideaDirection !== 'similar') params.set('dir', state.ideaDirection);
+    if ((state.pickedTerms || []).length) params.set('terms', state.pickedTerms.join('|'));
+  }
+  if (state.entrance === 'paper') {
+    if (state.seedKey) params.set('seed', state.seedKey);
+    if (state.paperDirection !== 'near') params.set('dir', state.paperDirection);
+  }
+  setHashQuery(params);
+}
+
+function restoreEntrance() {
+  const params = hashQuery();
+  const entrance = params.get('e');
+  if (entrance && ENTRANCES[entrance]) state.entrance = entrance;
+  const corpus = params.get('corpus');
+  if (corpus) {
+    state.rangeCorpusId = corpus;
+    state.rangeSources = [{source_type: 'corpus', source_id: corpus, label: params.get('material') || '研究集合'}];
+  }
+  if (params.get('material')) state.rangeLabel = params.get('material');
+  if (params.get('order') === 'forgotten') state.ordering = 'forgotten';
+  if (params.get('q')) state.ideaText = params.get('q');
+  if (params.get('dir')) {
+    if (state.entrance === 'paper') state.paperDirection = params.get('dir');
+    else state.ideaDirection = params.get('dir');
+  }
+  if (params.get('terms')) state.pickedTerms = params.get('terms').split('|').filter(Boolean);
+  if (params.get('seed')) state.seedKey = params.get('seed');
+}
+
+async function drawPaper(){
+  const button = $('#draw');
+  button.disabled = true;
+  button.innerHTML = '<span class="spinner"></span> 正在抽取';
+  try {
+    const entrance = state.entrance;
+    const picked = (state.pickedTerms || []).filter(Boolean);
+    const ideaText = ($('#draw-idea')?.value || state.ideaText || '').trim();
+    const tail = Number($('#draw-tail')?.value || state.tail || 5);
+    const minDistance = Number($('#distance-min')?.value ?? state.distanceMin);
+    const maxDistance = Number($('#distance-max')?.value ?? state.distanceMax);
+    if ($('#draw-idea')) state.ideaText = ideaText;
+    if ($('#draw-seed-picker')?.getValue) state.seedKey = $('#draw-seed-picker').getValue();
+    state.tail = tail;
+
+    let mode = 'random';
+    let query = '';
+    let seed = '';
+    let extreme = 'similar';
+    let min = 0;
+    let max = 2;
+    let terms = [];
+
+    if (entrance === 'chance') {
+      mode = state.ordering === 'forgotten' ? 'forgotten' : 'random';
+    } else if (entrance === 'idea') {
+      const direction = $('#draw-idea-direction')?.value || state.ideaDirection;
+      state.ideaDirection = direction;
+      if (picked.length && !ideaText) {
+        mode = 'words';
+        terms = picked;
+      } else if (direction === 'range') {
+        mode = 'distant';
+        query = ideaText;
+        min = minDistance;
+        max = maxDistance;
+      } else {
+        mode = 'extreme';
+        query = ideaText;
+        extreme = direction === 'dissimilar' ? 'dissimilar' : 'similar';
+      }
+    } else {
+      const direction = $('#draw-paper-direction')?.value || state.paperDirection;
+      state.paperDirection = direction;
+      seed = state.seedKey || '';
+      if (direction === 'range') {
+        mode = 'distant';
+        min = minDistance;
+        max = maxDistance;
+      } else {
+        // Near and far are the two tails of the ordering around this
+        // paper, drawn from at random. A fixed distance floor would be a
+        // claim about the library's geometry, and this library's
+        // distances all sit below 0.75 — so "farther than 1.0" could never
+        // return anything.
+        mode = 'extreme';
+        extreme = direction === 'far' ? 'dissimilar' : 'similar';
+      }
+    }
+
+    rememberEntrance();
+
+    const body = {
+      mode, collection: '',
+      corpus_id: state.rangeCorpusId || '',
+      extreme, tail, terms, query, seed_key: seed,
+      min_distance: min, max_distance: max,
+      item_types: $$('#type-picker-host input[type=checkbox]:checked').map(i => i.dataset.type),
+      exclude: state.excluded,
+      articles_only: $('#articles-only')?.checked || false,
+    };
+    const result = await api('/draw', body);
+    state.current = result.paper;
+    state.excluded = [...new Set([...state.excluded, result.paper.key])];
+    const distanceNote = result.paper.distance !== undefined && result.paper.distance !== null
+      ? `<span class="distance-note">与参照的余弦距离 ${Number(result.paper.distance).toFixed(3)}</span>` : '';
+    $('#draw-result').innerHTML = `<div class="box result-box"><div class="result-head"><span class="section-kicker">DRAWN</span><h2>这一次，遇见它</h2></div><span class="helper">从 ${result.candidates} 篇候选中随机抽取</span>${distanceNote}</div><div class="result-highlight">${card(result.paper)}</div><div class="actions"><button id="skip-paper" class="secondary">跳过，再抽一篇</button><button id="reset-round" class="link-button">清空本轮排除记录</button></div>`;
+    bindCards($('#draw-result'));
+    $('#skip-paper').onclick = action(async () => { await api('/papers/' + state.current.key + '/skip', {}); await drawPaper(); });
+    $('#reset-round').onclick = () => { state.excluded = []; notice('本轮排除记录已清空。'); };
+    if (result.semantic?.warnings?.length) notice(result.semantic.warnings.join('\n'));
+  } finally {
+    button.disabled = false;
+    button.innerHTML = '✳ 抽一篇论文 <span>↗</span>';
+  }
+}
+
 async function openPaper(key){const data=await api('/papers/'+key);state.current=data.paper;state.feedback=data.feedback;if(location.hash!=='#explorer')location.hash='explorer';else await renderExplorer();}
 function cloudConsent(){return `<label class="check"><input id="cloud-consent" type="checkbox">将选中的文本发送给 ${esc(state.ai.provider||'当前 AI 服务')} / ${esc(state.ai.model||'模型')}，可能产生费用</label>`}
 async function consumeHandoff(){try{const key=localStorage.getItem('paper-roulette.selected-key');if(key&&/^[A-Z0-9]{8}$/.test(key)){localStorage.removeItem('paper-roulette.selected-key');return key}}catch(e){}return ''}

@@ -35,7 +35,7 @@ class Gateway:
                 'pages': [], 'fingerprint': key}
     def semantic(self, **kwargs):
         return {'items': [], 'warnings': []}
-    def semantic_tails(self, query, tail=5, allowed_keys=None, limit=1000):
+    def semantic_tails(self, query, tail=5, allowed_keys=None, limit=1000, seed_key=''):
         self.last_query = query
         self.last_tail = tail
         self.last_allowed = allowed_keys
