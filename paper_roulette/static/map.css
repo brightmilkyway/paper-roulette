@@ -118,3 +118,12 @@ details.quality-panel[open]>summary::before{transform:rotate(90deg)}
   .viewport{min-height:360px}
   .side-panel{min-height:520px}
 }
+
+/* A legend row is a filter you can click, so it reads as one: it lifts on
+   hover, and the one that is on stays marked. */
+.legend-row.clickable{cursor:pointer;border-radius:6px;padding-left:6px;padding-right:6px;margin:0 -6px;transition:background .12s}
+.legend-row.clickable:hover{background:#f2f5ea}
+.legend-row.clickable:focus-visible{outline:2px solid #8aa17a;outline-offset:1px}
+.legend-row.active{background:#e8efdb}
+.legend-row.active .name{color:#2f4a1e}
+.legend-row.active::after{content:'筛选中';font-size:9px;color:#5c7a4a;grid-column:3;justify-self:end}

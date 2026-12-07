@@ -429,7 +429,10 @@ function legendColors() {
 function renderLegend() {
   const rows = legendColors();
   $('#cluster-count').textContent = state.colorMode === 'cluster' ? `${state.clusters.length} 个分区` : '着色说明';
-  $('#legend').innerHTML = rows.map((row) => `<div class="legend-row${row.name && row.keywords && row.keywords.length ? ' named' : ''}">
+  const active = state.cluster === '' ? null : Number(state.cluster);
+  $('#legend').innerHTML = rows.map((row) => {
+    const pressed = row.clusterId !== undefined && active === Number(row.clusterId);
+    return `<div class="legend-row${row.name && row.keywords && row.keywords.length ? ' named' : ''}${row.clusterId !== undefined ? ' clickable' : ''}${pressed ? ' active' : ''}"${row.clusterId !== undefined ? ` data-row-cluster="${row.clusterId}" role="button" tabindex="0" aria-pressed="${pressed}"` : ''}>
       <span class="swatch" style="background:${row.color}"></span>
       <span class="name"${row.clusterId !== undefined ? ` data-cluster="${row.clusterId}" title="双击可以改名字"` : ''}>${esc(row.name)}</span>
       ${row.size !== '' ? `<span class="size">${row.size} 篇</span>` : ''}
@@ -438,7 +441,33 @@ function renderLegend() {
       ${row.coherence !== null && row.coherence !== undefined ? `<span class="coherence" title="这是模型对分区内部一致性的估计，不是由数据算出的聚类质量指标">AI 估计的一致性 ${row.coherence.toFixed(2)}</span>` : ''}
       ${row.uncertainty ? `<span class="coherence" title="模型对这个命名的把握程度">把握：${esc(row.uncertainty)}</span>` : ''}
       ${row.evidence_level ? `<span class="coherence" title="这个命名所依据的证据强度">证据：${esc(row.evidence_level)}</span>` : ''}
-    </div>`).join('') || '<p class="muted">没有可显示的分区。</p>';
+    </div>`;
+  }).join('') || '<p class="muted">没有可显示的分区。</p>';
+  bindLegendRows();
+}
+
+// One click filters to a partition; a second click clears it. The action is
+// deferred so that a double-click — which renames the partition — does not
+// first toggle the filter twice.
+let legendClickTimer = null;
+function bindLegendRows() {
+  document.querySelectorAll('.legend-row[data-row-cluster]').forEach((row) => {
+    const choose = () => {
+      const id = String(row.dataset.rowCluster);
+      state.cluster = state.cluster === id ? '' : id;
+      const select = document.getElementById('filter-cluster');
+      if (select) select.value = state.cluster;
+      applyFilters();
+      renderLegend();
+    };
+    row.onclick = () => {
+      if (legendClickTimer) { clearTimeout(legendClickTimer); legendClickTimer = null; return; }
+      legendClickTimer = setTimeout(() => { legendClickTimer = null; choose(); }, 220);
+    };
+    row.onkeydown = (event) => {
+      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); choose(); }
+    };
+  });
 }
 
 function drawLegendColors() { /* legend is DOM-based; nothing to paint on the canvas */ }
