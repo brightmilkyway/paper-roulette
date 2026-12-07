@@ -134,3 +134,38 @@
 
 .studio-edit-form{display:grid;gap:10px;margin:12px 0;padding:14px;border:1px solid #dfe5d3;border-radius:9px;background:#fafbf6}
 .studio-edit-form .actions{margin:0}
+
+/* --- the Bridge Lab workspace (ADR-011) -------------------------------- */
+.bridge-workspace-box{margin-bottom:18px}
+.bridge-columns{display:grid;grid-template-columns:minmax(210px,260px) minmax(0,1fr) minmax(280px,360px);gap:16px;margin-top:12px;align-items:start}
+@media (max-width:1100px){.bridge-columns{grid-template-columns:1fr}}
+.bridge-shelf,.bridge-desk,.bridge-assistant{border:1px solid #e2e6da;border-radius:9px;padding:12px 13px;background:#fcfcfa}
+.bridge-shelf h3,.bridge-desk h3,.bridge-assistant h3{font-size:12px;letter-spacing:.08em;color:#6b7359;margin:0 0 10px}
+.bridge-shelf-items{display:flex;flex-direction:column;gap:5px;margin:10px 0}
+.shelf-item{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:11.5px;padding:5px 8px;background:#f2f5ea;border-radius:6px}
+.bridge-actions{display:flex;flex-direction:column;gap:7px;margin-top:10px}
+.bridge-graph{min-height:90px;border:1px dashed #dfe4d6;border-radius:7px;padding:10px;margin-bottom:12px}
+.graph-nodes{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
+.graph-node{display:inline-flex;flex-direction:column;align-items:center;gap:1px;padding:5px 9px;background:#eaf0dd;border-radius:14px;font-size:11px;cursor:default}
+.graph-node small{font-size:8.5px;color:#7a856b}
+.graph-edges{display:flex;flex-direction:column;gap:3px}
+.graph-edge{font-size:10.5px;color:#6b7359}
+.graph-row{display:flex;align-items:center;gap:6px;font-size:11px;padding:4px 0;border-bottom:1px dotted #e8ecdf}
+.graph-row input{font-size:11px;padding:3px 5px;min-width:80px}
+.graph-row select{font-size:10.5px;padding:3px}
+.bridge-summary{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:10px}
+.suggestion-card{border:1px solid #e2e6da;border-radius:8px;padding:11px 12px;margin-bottom:10px;background:#fff}
+.suggestion-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:5px}
+.suggestion-kind{font-size:10.5px;color:#5c6749}
+.evidence-badge{font-size:10px;padding:2px 7px;border-radius:9px;white-space:nowrap}
+.evidence-badge.strong{background:#dfead2;color:#33512a}
+.evidence-badge.partial{background:#eef0d8;color:#5b6136}
+.evidence-badge.weak{background:#f0f1ea;color:#7a816e}
+.evidence-badge.challenged{background:#f6e2dc;color:#8a4433}
+.suggestion-card h4{font-size:12.5px;margin:0 0 5px}
+.suggestion-detail{font-size:11.5px;color:#4d5545;margin:0 0 6px;white-space:pre-wrap}
+.suggestion-meta{display:flex;gap:12px;flex-wrap:wrap;font-size:10.5px;color:#7a816e;margin-bottom:5px}
+.suggestion-note{font-size:10.5px;color:#8a6a3a;margin:3px 0}
+.suggestion-actions{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:8px}
+.suggestion-actions .field{margin:0}
+.workspace-empty{text-align:left;padding:8px 0}

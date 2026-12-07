@@ -66,6 +66,22 @@ const test = base.test.extend({
     await use({ page, ready, goTo, cloudReady });
   },
 
+  // The Bridge Lab's workspace shows the sessions that exist, so a test
+  // about an empty workspace needs an empty one. The store's path comes
+  // from the environment when the application starts, so the server would
+  // have to be restarted to change it — clearing through the API is
+  // simpler and it is what a reader would do anyway.
+  cleanSessions: async ({ request }, use) => {
+    const token = (await (await request.get('/api/bootstrap')).json()).token;
+    const rows = (await (await request.get('/api/bridge-sessions', {
+      headers: { 'X-Paper-Token': token } })).json()).sessions || [];
+    for (const row of rows) {
+      await request.delete('/api/bridge-sessions/' + row.id, {
+        headers: { 'X-Paper-Token': token } });
+    }
+    await use();
+  },
+
   // Fails the test if the page logged an error while it ran.
   _noPageErrors: [async ({ page }, use) => {
     const problems = [];

@@ -33,6 +33,11 @@ async function renderPage(page){
 // `app-ready` counts finished renders. A test waits for it to change rather
 // than for an element, which would be the element it is about to assert on.
 // `app-page` names the page, so a test can wait for the right one.
+// For diagnosis: the boot sequence catches a rendering error and
+// replaces the page with a message that hides it. This lets the browser
+// be asked what actually failed.
+window.__renderPage=renderPage;
+
 async function route(){
   const page=(location.hash||'#discovery').slice(1).split('/')[0].split('?')[0];
   changePage(page);notice('');
@@ -784,9 +789,247 @@ function bridgePaperChips(keys,titles){
   return keys.map((key,index)=>`<span class="chip">${esc((titles&&titles[key])||key)}${titles&&titles[key]?'':` · ${esc(key)}`}</span>`).join('');
 }
 
+/* ---------------------------------------------------------- bridge workspace */
+
+// The vocabulary of an exploration, from ADR-011.
+const BRIDGE_KINDS=[['structural_similarity','结构相似'],['mechanism_transfer','机制迁移'],
+  ['method_transfer','方法迁移'],['scale_shift','尺度转换'],['concept_conflict','概念冲突'],
+  ['reverse_transfer','反向迁移（负面类比）']];
+const BRIDGE_EVIDENCE=[['evidence_backed','有原文证据'],['partially_supported','部分支持'],
+  ['analogy','目前主要是结构类比'],['speculative','尚待验证的构想'],['challenged','已发现反例或重要限制']];
+const BRIDGE_VERDICT_LABELS={supported:'结构对应',functional_analogy:'功能类比',
+  surface_only:'表面相似但不可直接迁移',insufficient_evidence:'缺少证据',
+  counterexample_found:'已发现反例，不建议迁移'};
+const BRIDGE_TRANSFORM_LABELS={unchanged:'保持不变',concept_substituted:'概念替换',
+  scale_shifted:'尺度转换',relations_added_or_removed:'增加或删除关系',
+  needs_redefinition:'需要重新定义',not_transferable:'无法迁移'};
+const BRIDGE_NODE_TYPES=[['paper','论文'],['theory','理论'],['concept','概念'],
+  ['method','方法'],['question','研究问题'],['corpus','研究集合'],['hypothesis','假设']];
+const BRIDGE_EDGE_TYPES=[['similar','相似'],['contains','包含'],['supports','支持'],
+  ['conflicts','冲突'],['transfers','迁移'],['transforms','转化'],
+  ['causal','因果机制关联'],['unverified','尚待验证的联系']];
+
+function bridgeKindLabel(kind){return (BRIDGE_KINDS.find(k=>k[0]===kind)||[,kind||''])[1];}
+function bridgeEvidenceLabel(status){return (BRIDGE_EVIDENCE.find(k=>k[0]===status)||[,status||''])[1];}
+function bridgeStatusClass(status){return ({evidence_backed:'strong',partially_supported:'partial',
+  analogy:'weak',speculative:'weak',challenged:'challenged'})[status]||'weak';}
+
+async function renderBridgeWorkspace(){
+  const host=$('#bridge-workspace');
+  if(!host)return;
+  const sessions=(await api('/bridge-sessions')).sessions||[];
+  if(!sessions.length){
+    host.innerHTML=`<div class="workspace-empty"><p class="helper">还没有探索会话。</p>
+      <p class="helper">放几份材料进来——两篇论文、两个研究集合，或者一个关键词——然后问「这两边可能有什么联系」。不需要先想清楚假设。</p>
+      <button id="bridge-new-session" class="primary">＋ 开一次探索</button></div>`;
+    $('#bridge-new-session').onclick=action(async()=>{
+      const created=await api('/bridge-sessions',{seeds:[],blank:true});
+      // The id has to be kept: without it the workspace falls back to the
+      // first session in the list, which is nothing when the list is
+      // empty.
+      state.bridgeSessionId=created.id;
+      notice('已开一个空会话。往材料架里放东西吧。');
+      await renderBridgeWorkspace();
+    });
+    return;
+  }
+  if(!sessions.some(s=>s.id===state.bridgeSessionId))state.bridgeSessionId=sessions[0]?sessions[0].id:'';
+  if(!state.bridgeSessionId){
+    host.innerHTML='<div class="workspace-empty"><p class="helper">没有可打开的探索会话。</p></div>';
+    return;
+  }
+  const session=await api('/bridge-sessions/'+state.bridgeSessionId);
+  const suggestions=session.suggestions||[];
+  const summary=session.summary||{by_kind:{},by_status:{},total:0};
+  const corpora=(await api('/corpora')).corpora||[];
+  const corpusOptions=corpora.map(row=>`<option value="${esc(row.corpus_id||row.id)}">${esc(row.name||'未命名')}（${row.member_count||0} 篇）</option>`).join('');
+
+  host.innerHTML=`<div class="bridge-columns">
+    <section class="bridge-shelf">
+      <h3>材料架</h3>
+      <div class="fields-row"><label class="field small">源领域材料<select id="bridge-shelf-source"><option value="">选一个研究集合</option>${corpusOptions}</select></label>
+      <label class="field small">目标领域材料<select id="bridge-shelf-target"><option value="">选一个研究集合</option>${corpusOptions}</select></label></div>
+      <div class="bridge-shelf-items" id="bridge-shelf-items"></div>
+      <p class="helper">材料可以是论文、关键词或研究集合。选好两边，再问「可能有什么联系」。</p>
+      <div class="bridge-actions"><button id="bridge-ask" class="primary">问：可能有什么联系</button>
+      <button id="bridge-add-corpus" class="secondary">＋ 把集合放进材料架</button></div>
+      <p class="helper" id="bridge-job-note"></p>
+    </section>
+    <section class="bridge-desk">
+      <h3>探索桌面</h3>
+      <div class="bridge-graph" id="bridge-graph"><p class="helper">图的节点是论文、概念、方法与假设；边是它们之间的关系。</p></div>
+      <div class="bridge-nodes">
+        <h4>节点</h4>
+        <div id="bridge-node-list"></div>
+        <button id="bridge-add-node" class="link-button">＋ 加一个节点</button>
+      </div>
+      <div class="bridge-edges">
+        <h4>关系</h4>
+        <div id="bridge-edge-list"></div>
+        <button id="bridge-add-edge" class="link-button">＋ 加一条关系</button>
+      </div>
+    </section>
+    <section class="bridge-assistant">
+      <h3>可能联系</h3>
+      <div class="bridge-summary">${Object.entries(summary.by_kind||{}).map(([kind,count])=>`<span class="tiny-tag">${esc(bridgeKindLabel(kind))} ${count}</span>`).join('')||'<span class="tiny-tag">还没有</span>'}</div>
+      <div id="bridge-suggestions">${suggestions.map(suggestionCard).join('')||'<p class="helper">问一次，就会有若干条可能的联系出现。每条都带着它的证据状态。</p>'}</div>
+    </section>
+  </div>`;
+
+  // --- the shelf -----------------------------------------------------------
+  const renderShelf=async()=>{
+    const host2=$('#bridge-shelf-items');
+    const seeds=session.seeds||[];
+    if(!seeds.length){host2.innerHTML='<p class="helper">材料架是空的。</p>';return;}
+    const library=state.papers||[];
+    host2.innerHTML=seeds.map(key=>{
+      const paper=library.find(p=>p.key===key);
+      return `<div class="shelf-item"><span>${esc(paper?paper.title:key)}</span>
+        <button class="link-button" data-remove-seed="${esc(key)}">移除</button></div>`;
+    }).join('');
+    host2.querySelectorAll('[data-remove-seed]').forEach(button=>button.onclick=action(async()=>{
+      const next=(session.seeds||[]).filter(k=>k!==button.dataset.removeSeed);
+      await api('/bridge-sessions/'+state.bridgeSessionId,{seeds:next},'PATCH');
+      await renderBridgeWorkspace();
+    }));
+  };
+  await renderShelf();
+
+  $('#bridge-add-corpus').onclick=action(async()=>{
+    const source=$('#bridge-shelf-source').value;
+    const target=$('#bridge-shelf-target').value;
+    if(!source&&!target){notice('先选一个研究集合。');return;}
+    const corpusIds=[source,target].filter(Boolean);
+    const created=await api('/bridge-sessions',{corpus_ids:corpusIds,title:'新的探索'});
+    state.bridgeSessionId=created.id;
+    notice('已把材料放进新的探索会话。');
+    await renderBridgeWorkspace();
+  });
+
+  $('#bridge-ask').onclick=action(async()=>{
+    const note=$('#bridge-job-note');
+    const source=$('#bridge-shelf-source').value;
+    const target=$('#bridge-shelf-target').value;
+    if(!source&&!target&&!(session.seeds||[]).length){notice('先放点材料：选一个研究集合，或加几篇论文。');return;}
+    note.textContent='正在找……';
+    const started=await api('/bridge-sessions/'+state.bridgeSessionId+'/explore',{
+      source_corpus_id:source||'',target_corpus_id:target||'',count:5});
+    watchJob(started.job_id,'#bridge-job-note','#bridge-suggestions',async()=>{
+      note.textContent='';
+      await renderBridgeWorkspace();
+    });
+  });
+
+  // --- the graph -----------------------------------------------------------
+  const renderGraph=()=>{
+    const nodes=session.nodes||[];
+    const edges=session.edges||[];
+    const host2=$('#bridge-graph');
+    if(!nodes.length&&!edges.length){
+      host2.innerHTML='<p class="helper">图的节点是论文、概念、方法与假设；边是它们之间的关系。</p>';
+    }else{
+      host2.innerHTML=`<div class="graph-nodes">${nodes.map(node=>`<span class="graph-node" data-node="${esc(node.id)}" title="${esc(node.label||node.type)}">${esc(node.label||node.id)}<small>${esc((BRIDGE_NODE_TYPES.find(t=>t[0]===node.type)||[,''])[1])}</small></span>`).join('')}</div>
+        <div class="graph-edges">${edges.map(edge=>`<span class="graph-edge">${esc(edge.from)} —${esc((BRIDGE_EDGE_TYPES.find(t=>t[0]===edge.type)||[,edge.type])[1])}→ ${esc(edge.to)}</span>`).join('')}</div>`;
+    }
+    // Each node is paired with the edge that leaves it, if there is one.
+    // A node that has just been added has none, which is the normal state
+    // rather than an error.
+    $('#bridge-node-list').innerHTML=nodes.map(node=>{
+      const edge=edges.find(e=>e.from===node.id)||{};
+      return `<div class="graph-row"><span class="graph-node" data-node="${esc(node.id)}">${esc(node.label||node.id)}</span>
+      <select data-edge-type="${esc(node.id)}">${BRIDGE_EDGE_TYPES.map(([value,label])=>`<option value="${value}"${edge.type===value?' selected':''}>${label}</option>`).join('')}</select>
+      <input type="text" data-edge-to="${esc(node.id)}" placeholder="连到哪个节点" value="${esc(edge.to||'')}">
+      <button class="link-button" data-save-edge="${esc(node.id)}">存</button>
+      <button class="link-button" data-del-node="${esc(node.id)}">删</button></div>`;
+    }).join('');
+    $('#bridge-edge-list').innerHTML=edges.map(edge=>`<div class="graph-row">${esc(edge.from)} → ${esc(edge.to)}（${esc((BRIDGE_EDGE_TYPES.find(t=>t[0]===edge.type)||[,edge.type])[1])}）</div>`).join('');
+  };
+  renderGraph();
+
+  $('#bridge-node-list').querySelectorAll('[data-save-edge]').forEach(button=>button.onclick=action(async()=>{
+    const from=button.dataset.saveEdge;
+    const type=$('#bridge-node-list [data-edge-type="'+from+'"]').value;
+    const to=$('#bridge-node-list [data-edge-to="'+from+'"]').value.trim();
+    if(!to){notice('写上要连到的节点。');return;}
+    const edges=(session.edges||[]).filter(e=>!(e.from===from&&e.to===to));
+    edges.push({from,to,type});
+    await api('/bridge-sessions/'+state.bridgeSessionId,{edges},'PATCH');
+    await renderBridgeWorkspace();
+  }));
+  $('#bridge-node-list').querySelectorAll('[data-del-node]').forEach(button=>button.onclick=action(async()=>{
+    const id=button.dataset.delNode;
+    const nodes=(session.nodes||[]).filter(n=>n.id!==id);
+    const edges=(session.edges||[]).filter(e=>e.from!==id&&e.to!==id);
+    await api('/bridge-sessions/'+state.bridgeSessionId,{nodes,edges},'PATCH');
+    await renderBridgeWorkspace();
+  }));
+
+  $('#bridge-add-node').onclick=action(async()=>{
+    const label=prompt('节点的名字');
+    if(!label)return;
+    const type=prompt('类型：'+BRIDGE_NODE_TYPES.map(t=>t[0]).join(' / '),'concept');
+    const nodes=[...(session.nodes||[]),{id:'n'+Date.now().toString(36),label:label.trim(),type:(type||'concept').trim()}];
+    await api('/bridge-sessions/'+state.bridgeSessionId,{nodes},'PATCH');
+    await renderBridgeWorkspace();
+  });
+
+  // --- the suggestions -----------------------------------------------------
+  $('#bridge-suggestions').querySelectorAll('[data-keep-suggestion]').forEach(button=>button.onclick=action(async()=>{
+    const id=button.dataset.keepSuggestion;
+    const current=(suggestions.find(x=>x.id===id)||{}).notes||'';
+    await api('/bridge-suggestions/'+id,{notes:current?(current+'（已保留）'):'（已保留）'},'PATCH');
+    notice('已保留。');
+    await renderBridgeWorkspace();
+  }));
+  $('#bridge-suggestions').querySelectorAll('[data-promote-suggestion]').forEach(button=>button.onclick=action(async()=>{
+    const id=button.dataset.promoteSuggestion;
+    const suggestion=suggestions.find(x=>x.id===id)||{};
+    const title=suggestion.title||'新的跨界线索';
+    const hypothesis=suggestion.detail||title;
+    const created=await api('/bridge-suggestions/'+id+'/promote',{title,hypothesis});
+    notice('已提升为正式线索：'+created.title);
+    state.bridgeSessionId=state.bridgeSessionId;
+    await renderBridges();
+  }));
+  $('#bridge-suggestions').querySelectorAll('[data-del-suggestion]').forEach(button=>button.onclick=action(async()=>{
+    await api('/bridge-suggestions/'+button.dataset.delSuggestion,{},'DELETE');
+    await renderBridgeWorkspace();
+  }));
+  $('#bridge-suggestions').querySelectorAll('[data-set-status]').forEach(select=>select.onchange=action(async()=>{
+    await api('/bridge-suggestions/'+select.dataset.setStatus,{evidence_status:select.value},'PATCH');
+    await renderBridgeWorkspace();
+  }));
+}
+
+function suggestionCard(suggestion){
+  return `<article class="suggestion-card" data-suggestion="${esc(suggestion.id)}">
+    <div class="suggestion-head"><span class="suggestion-kind">${esc(bridgeKindLabel(suggestion.kind))}</span>
+      <span class="evidence-badge ${esc(bridgeStatusClass(suggestion.evidence_status))}">${esc(bridgeEvidenceLabel(suggestion.evidence_status))}</span></div>
+    <h4>${esc(suggestion.title||'（无标题）')}</h4>
+    <p class="suggestion-detail">${esc(suggestion.detail||'')}</p>
+    <div class="suggestion-meta">
+      <span>判定：${esc(BRIDGE_VERDICT_LABELS[suggestion.verdict]||suggestion.verdict||'—')}</span>
+      <span>迁移：${esc(BRIDGE_TRANSFORM_LABELS[suggestion.transformation]||suggestion.transformation||'—')}</span>
+    </div>
+    ${suggestion.status_note?`<p class="suggestion-note">${esc(suggestion.status_note)}</p>`:''}
+    ${suggestion.notes?`<p class="suggestion-note">${esc(suggestion.notes)}</p>`:''}
+    <div class="suggestion-actions">
+      <label class="field small">证据状态<select data-set-status="${esc(suggestion.id)}">
+        ${BRIDGE_EVIDENCE.map(([value,label])=>`<option value="${value}"${suggestion.evidence_status===value?' selected':''}>${label}</option>`).join('')}
+      </select></label>
+      <button class="link-button" data-keep-suggestion="${esc(suggestion.id)}">保留</button>
+      <button class="secondary" data-promote-suggestion="${esc(suggestion.id)}">提升为正式线索</button>
+      <button class="link-button" data-del-suggestion="${esc(suggestion.id)}">删掉</button>
+    </div>
+  </article>`;
+}
+
 async function renderBridges(){
   $('#content').innerHTML=intro('BRIDGE LAB','把一个方法，带到另一个问题上',
     '跨学科探索真正的产出不是「找到一篇远方的论文」，而是一句可被检验的话：某个方法也许可以用在另一个问题上，因为……这里记下这类假设，双方证据与判定都在这里，被否定也保留。')
+    +`<section class="box bridge-workspace-box"><h2>工作台</h2>
+      <p class="helper">先放材料，再问可能有什么联系。不需要先想清楚假设——探索的记录本身就是结果。</p>
+      <div id="bridge-workspace"></div></section>`
     +`<section class="box"><h2>写下一条跨界假设</h2>
       <div class="fields-row"><label class="field">标题<input id="bridge-title" type="text" placeholder="例如：从叙事学的「视角」到计算文学的「叙述结构」"></label>
       <label class="field">假设陈述<textarea id="bridge-hypothesis" rows="3" placeholder="A 的什么方法，也许可以用在 B 的什么问题上，因为……"></textarea></label></div>
@@ -862,6 +1105,7 @@ async function renderBridges(){
   }catch(error){ /* no corpora yet; the hand-written keys still work */ }
 
   await loadBridges();
+  await renderBridgeWorkspace();
 }
 
 async function loadBridges(){

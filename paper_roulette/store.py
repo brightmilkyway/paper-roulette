@@ -27,7 +27,14 @@ class Store:
             CREATE TABLE IF NOT EXISTS subscriptions(id TEXT PRIMARY KEY, name TEXT, url TEXT, issn TEXT, created TEXT);
             CREATE TABLE IF NOT EXISTS picks(id TEXT PRIMARY KEY, external_id TEXT, title TEXT, journal TEXT, doi TEXT, date TEXT, source TEXT, url TEXT, abstract TEXT, kept INTEGER DEFAULT 0, zotero_key TEXT, created TEXT);
             CREATE TABLE IF NOT EXISTS bridges(id TEXT PRIMARY KEY, title TEXT, hypothesis TEXT, source_domain TEXT, target_domain TEXT,
-                                               source_keys TEXT, target_keys TEXT, mappings TEXT, status TEXT, notes TEXT, created TEXT, updated TEXT);
+                                               source_keys TEXT, target_keys TEXT, mappings TEXT, status TEXT, notes TEXT, session_id TEXT, created TEXT, updated TEXT);
+            CREATE TABLE IF NOT EXISTS bridge_sessions(id TEXT PRIMARY KEY, title TEXT, seeds TEXT, corpus_ids TEXT,
+            nodes TEXT, edges TEXT, branches TEXT, suggestions TEXT,
+            annotations TEXT, evidence TEXT, created TEXT, updated TEXT);
+            CREATE TABLE IF NOT EXISTS bridge_suggestions(id TEXT PRIMARY KEY, session_id TEXT, kind TEXT, title TEXT,
+            detail TEXT, evidence_status TEXT, transformation TEXT,
+            source_refs TEXT, target_refs TEXT, verdict TEXT,
+            notes TEXT, status_source TEXT, status_note TEXT, created TEXT, updated TEXT);
             CREATE TABLE IF NOT EXISTS corpora(id TEXT PRIMARY KEY, name TEXT, description TEXT, membership_mode TEXT,
                                                sources TEXT, filters TEXT, operations TEXT,
                                                corpus_version INTEGER, corpus_fingerprint TEXT,
@@ -40,7 +47,10 @@ class Store:
             db.execute("UPDATE jobs SET status='interrupted',error='应用已重启，请重新运行任务。' WHERE status IN ('queued','running')")
             # Older databases have no snapshot column. Adding one is safe:
             # the old rows keep working, they just have no snapshot.
-            for table, column, definition in (('reports', 'snapshot', 'TEXT'),
+            for table, column, definition in (('bridges', 'session_id', 'TEXT'),
+                                              ('bridge_suggestions', 'status_source', 'TEXT'),
+                                              ('bridge_suggestions', 'status_note', 'TEXT'),
+                                              ('reports', 'snapshot', 'TEXT'),
                                               ('reports', 'corpus_id', 'TEXT'),
                                               ('reports', 'zotero_notes', 'TEXT')):
                 columns = {row['name'] for row in db.execute('PRAGMA table_info(%s)' % table)}
@@ -468,15 +478,141 @@ class Store:
                    json.dumps(list(data.get('target_keys') or [])[:40], ensure_ascii=False),
                    json.dumps(data.get('mappings') or [], ensure_ascii=False),
                    str(data.get('status') or 'pending')[:40],
-                   str(data.get('notes') or '')[:4000])
+                   str(data.get('notes') or '')[:4000],
+                   str(data.get('session_id') or '')[:64])
             if existing:
                 db.execute('UPDATE bridges SET title=?,hypothesis=?,source_domain=?,target_domain=?,'
-                           'source_keys=?,target_keys=?,mappings=?,status=?,notes=?,updated=? WHERE id=?',
+                           'source_keys=?,target_keys=?,mappings=?,status=?,notes=?,session_id=?,'
+                           'updated=? WHERE id=?',
                            row[1:] + (now(), bridge_id))
             else:
-                db.execute('INSERT INTO bridges VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                #: Named, so that adding a column later does not break the
+                #: insert. `created` and `updated` are set here and are not
+                #: part of the row above.
+                db.execute('INSERT INTO bridges(id,title,hypothesis,source_domain,target_domain,'
+                           'source_keys,target_keys,mappings,status,notes,session_id,created,updated) '
+                           'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
                            row + (now(), now()))
         return self.bridge(bridge_id)
+
+    # --- exploration sessions (ADR-011) -------------------------------------
+
+    def save_session(self, data):
+        """Create or update an exploration session. Returns the stored row."""
+        session_id = str(data.get('id') or '') or uuid.uuid4().hex
+        title = str(data.get('title') or '').strip() or '未命名探索'
+        with self.db() as db:
+            existing = db.execute('SELECT id FROM bridge_sessions WHERE id=?',
+                                  (session_id,)).fetchone()
+            row = (session_id, title[:300],
+                   json.dumps(data.get('seeds') or [], ensure_ascii=False),
+                   json.dumps(data.get('corpus_ids') or [], ensure_ascii=False),
+                   json.dumps(data.get('nodes') or [], ensure_ascii=False),
+                   json.dumps(data.get('edges') or [], ensure_ascii=False),
+                   json.dumps(data.get('branches') or [], ensure_ascii=False),
+                   json.dumps(data.get('suggestions') or [], ensure_ascii=False),
+                   json.dumps(data.get('annotations') or [], ensure_ascii=False),
+                   json.dumps(data.get('evidence') or [], ensure_ascii=False))
+            if existing:
+                db.execute('UPDATE bridge_sessions SET title=?,seeds=?,corpus_ids=?,nodes=?,edges=?,'
+                           'branches=?,suggestions=?,annotations=?,evidence=?,updated=? WHERE id=?',
+                           row[1:] + (now(), session_id))
+            else:
+                db.execute('INSERT INTO bridge_sessions(id,title,seeds,corpus_ids,nodes,edges,branches,'
+                           'suggestions,annotations,evidence,created,updated) '
+                           'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                           row + (now(), now()))
+        return self.session(session_id)
+
+    def session(self, session_id):
+        with self.db() as db:
+            row = db.execute('SELECT * FROM bridge_sessions WHERE id=?', (session_id,)).fetchone()
+        return self._session_row(row) if row else None
+
+    def sessions(self):
+        with self.db() as db:
+            rows = list(db.execute('SELECT * FROM bridge_sessions ORDER BY updated DESC'))
+        return [self._session_row(row) for row in rows]
+
+    @staticmethod
+    def _session_row(row):
+        data = dict(row)
+        for field in ('seeds', 'corpus_ids', 'nodes', 'edges', 'branches',
+                      'suggestions', 'annotations', 'evidence'):
+            try:
+                value = json.loads(data.get(field) or '[]')
+            except ValueError:
+                value = []
+            data[field] = value if isinstance(value, list) else []
+        return data
+
+    def delete_session(self, session_id):
+        with self.db() as db:
+            db.execute('DELETE FROM bridge_suggestions WHERE session_id=?', (session_id,))
+            db.execute('DELETE FROM bridge_sessions WHERE id=?', (session_id,))
+
+    # --- the suggestions a session produced ----------------------------------
+
+    def save_suggestion(self, data):
+        """Create or update one suggestion. Returns the stored row."""
+        suggestion_id = str(data.get('id') or '') or uuid.uuid4().hex
+        session_id = str(data.get('session_id') or '')
+        with self.db() as db:
+            existing = db.execute('SELECT id FROM bridge_suggestions WHERE id=?',
+                                  (suggestion_id,)).fetchone()
+            row = (suggestion_id, session_id,
+                   str(data.get('kind') or '')[:80],
+                   str(data.get('title') or '')[:600],
+                   str(data.get('detail') or '')[:8000],
+                   str(data.get('evidence_status') or '')[:40],
+                   str(data.get('transformation') or '')[:80],
+                   json.dumps(data.get('source_refs') or [], ensure_ascii=False),
+                   json.dumps(data.get('target_refs') or [], ensure_ascii=False),
+                   str(data.get('verdict') or '')[:80],
+                   str(data.get('notes') or '')[:4000],
+                   str(data.get('status_source') or '')[:40],
+                   str(data.get('status_note') or '')[:400])
+            if existing:
+                db.execute('UPDATE bridge_suggestions SET session_id=?,kind=?,title=?,detail=?,'
+                           'evidence_status=?,transformation=?,source_refs=?,target_refs=?,verdict=?,'
+                           'notes=?,status_source=?,status_note=?,updated=? WHERE id=?',
+                           row[1:] + (now(), suggestion_id))
+            else:
+                db.execute('INSERT INTO bridge_suggestions(id,session_id,kind,title,detail,evidence_status,'
+                           'transformation,source_refs,target_refs,verdict,notes,status_source,status_note,'
+                           'created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                           row + (now(), now()))
+        return self.suggestion(suggestion_id)
+
+    def suggestion(self, suggestion_id):
+        with self.db() as db:
+            row = db.execute('SELECT * FROM bridge_suggestions WHERE id=?',
+                             (suggestion_id,)).fetchone()
+        return self._suggestion_row(row) if row else None
+
+    def suggestions(self, session_id=None):
+        with self.db() as db:
+            if session_id:
+                rows = list(db.execute('SELECT * FROM bridge_suggestions WHERE session_id=? '
+                                       'ORDER BY created DESC', (session_id,)))
+            else:
+                rows = list(db.execute('SELECT * FROM bridge_suggestions ORDER BY created DESC'))
+        return [self._suggestion_row(row) for row in rows]
+
+    @staticmethod
+    def _suggestion_row(row):
+        data = dict(row)
+        for field in ('source_refs', 'target_refs'):
+            try:
+                value = json.loads(data.get(field) or '[]')
+            except ValueError:
+                value = []
+            data[field] = value if isinstance(value, list) else []
+        return data
+
+    def delete_suggestion(self, suggestion_id):
+        with self.db() as db:
+            db.execute('DELETE FROM bridge_suggestions WHERE id=?', (suggestion_id,))
 
     def bridge(self, bridge_id):
         with self.db() as db:

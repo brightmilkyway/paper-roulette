@@ -28,6 +28,7 @@ from .corpus_builder import CorpusBuilder, enrich_availability
 from .sources import SourceError, SourceRegistry
 from . import export as export_module
 from .bridge import BridgeError, bridge_summary, review_question as bridge_review_question, validate_bridge
+from . import bridge_explore
 from .zotero import ZoteroGateway, IntegrationError
 from .analysis import Analyzer, AnalysisError
 
@@ -546,6 +547,40 @@ def create_app(gateway=None, analyzer=None, store=None):
             return str(getattr(map_routes, 'current_signature', '') or '')
         except Exception:
             return ''
+
+    def session_material(session, keys=None, corpus_id=''):
+        """The material on one side of an exploration.
+
+        Read from the library, so the model sees the real titles and the
+        real abstracts rather than a list of keys.
+        """
+        wanted = set(str(key) for key in (keys or []) if str(key))
+        for key in (session.get('seeds') or []):
+            wanted.add(str(key))
+        if corpus_id:
+            corpus = s.corpus(corpus_id)
+            if corpus:
+                for member in (corpus.get('members') or []):
+                    key = str(member.get('zotero_key') or '')
+                    if key:
+                        wanted.add(key)
+        if not wanted:
+            return []
+        try:
+            papers = g.items()
+        except Exception:
+            papers = []
+        out = []
+        for paper in papers:
+            if str(paper.get('key') or '') not in wanted:
+                continue
+            out.append({
+                'key': paper.get('key'),
+                'title': paper.get('title') or '',
+                'excerpt': (paper.get('abstract') or '')[:2000],
+                'year': paper.get('year'),
+            })
+        return out
 
     def indexed_keys():
         """The papers that have a semantic vector.
@@ -1111,6 +1146,160 @@ def create_app(gateway=None, analyzer=None, store=None):
     # verdicts, and can hand the hypothesis to a batch review for checking.
     # See docs/ADR-006.md.
 
+    # --- the exploration sessions (ADR-011) ---------------------------------
+
+    @app.get('/api/bridge-sessions')
+    def bridge_sessions():
+        return {'sessions': s.sessions()}
+
+    @app.get('/api/bridge-sessions/{session_id}')
+    def bridge_session(session_id: str):
+        row = s.session(session_id)
+        if row is None:
+            raise HTTPException(404, '探索会话不存在。')
+        row['suggestions'] = s.suggestions(session_id)
+        row['summary'] = bridge_explore.summarize(row['suggestions'])
+        return row
+
+    @app.post('/api/bridge-sessions')
+    def create_bridge_session(body: dict = Body(default={})):
+        seeds = [str(x) for x in (body.get('seeds') or [])][:200]
+        corpus_ids = [str(x) for x in (body.get('corpus_ids') or [])][:20]
+        # A session with no material is a deliberate blank one — the
+        # reader opens it and then puts things in. A request that looks
+        # like it meant to carry material and did not is still refused.
+        blank = bool(body.get('blank'))
+        if not seeds and not corpus_ids and not blank:
+            raise HTTPException(422, '至少放一份材料：一篇论文、一个关键词，或一个研究集合。')
+        row = s.save_session({
+            'title': str(body.get('title') or '').strip(),
+            'seeds': seeds,
+            'corpus_ids': corpus_ids,
+            'nodes': body.get('nodes') or [],
+            'edges': body.get('edges') or [],
+        })
+        return row
+
+    @app.patch('/api/bridge-sessions/{session_id}')
+    def update_bridge_session(session_id: str, body: dict = Body(default={})):
+        if s.session(session_id) is None:
+            raise HTTPException(404, '探索会话不存在。')
+        record = dict(s.session(session_id))
+        for field in ('title', 'seeds', 'corpus_ids', 'nodes', 'edges',
+                      'branches', 'suggestions', 'annotations', 'evidence'):
+            if field in body:
+                record[field] = body[field]
+        return s.save_session(record)
+
+    @app.delete('/api/bridge-sessions/{session_id}')
+    def delete_bridge_session(session_id: str):
+        if s.session(session_id) is None:
+            raise HTTPException(404, '探索会话不存在。')
+        s.delete_session(session_id)
+        return {'deleted': session_id}
+
+    @app.post('/api/bridge-sessions/{session_id}/explore')
+    def explore_bridge_session(session_id: str, body: dict = Body(default={})):
+        """Ask the model what the material might be connected through.
+
+        The material comes from the session: the papers it holds and the
+        corpora it points at. The answer comes back checked — a claim of
+        evidence that cannot show a quotation is downgraded before it is
+        stored.
+        """
+        row = s.session(session_id)
+        if row is None:
+            raise HTTPException(404, '探索会话不存在。')
+        if not a.status().get('ready'):
+            raise HTTPException(503, '当前 AI 配置不可用，请查看连接状态。')
+        source = session_material(row, body.get('source_keys'), body.get('source_corpus_id'))
+        target = session_material(row, body.get('target_keys'), body.get('target_corpus_id'))
+        if not source or not target:
+            raise HTTPException(422, '两边都要有材料：一句话、一篇论文，或一个研究集合。')
+        if not app.state.job_slots.acquire(blocking=False):
+            raise HTTPException(429, '已有 4 个任务在运行或排队，请等其中一个完成。')
+        try:
+            job_id = s.create_job('bridge')
+            app.state.pool.submit(run_bridge_explore, job_id, session_id, source, target,
+                                  int(body.get('count') or 5))
+        except Exception:
+            app.state.job_slots.release()
+            raise
+        return {'job_id': job_id}
+
+    @app.get('/api/bridge-suggestions/{suggestion_id}')
+    def bridge_suggestion(suggestion_id: str):
+        row = s.suggestion(suggestion_id)
+        if row is None:
+            raise HTTPException(404, '这条建议不存在。')
+        return row
+
+    @app.patch('/api/bridge-suggestions/{suggestion_id}')
+    def update_bridge_suggestion(suggestion_id: str, body: dict = Body(default={})):
+        row = s.suggestion(suggestion_id)
+        if row is None:
+            raise HTTPException(404, '这条建议不存在。')
+        record = dict(row)
+        for field in ('kind', 'title', 'detail', 'evidence_status', 'transformation',
+                      'verdict', 'notes', 'source_refs', 'target_refs'):
+            if field in body:
+                record[field] = body[field]
+        # The rule that a claim of evidence needs a quotation is about the
+        # *model*: it is what stops "evidence_backed" from being a
+        # decoration on a guess. The reader is different — they read the
+        # papers and found a counterexample, and that finding does not have
+        # to quote itself. So the check applies to a manual status only
+        # when the reader is claiming the model's kind of evidence: the
+        # source text.
+        if 'evidence_status' in body:
+            status = str(body['evidence_status'])
+            # The provenance of a status is a fact about the record, so it
+            # has its own field. The reader's note is left as they wrote
+            # it.
+            record['status_source'] = 'reader'
+            if status == 'evidence_backed':
+                quotes = record.get('quotes') or []
+                if not quotes:
+                    record['evidence_status'] = 'analogy'
+                    record['status_note'] = '手动标注为「有原文证据」，但没有引文，已降级。'
+        return s.save_suggestion(record)
+
+    @app.delete('/api/bridge-suggestions/{suggestion_id}')
+    def delete_bridge_suggestion(suggestion_id: str):
+        if s.suggestion(suggestion_id) is None:
+            raise HTTPException(404, '这条建议不存在。')
+        s.delete_suggestion(suggestion_id)
+        return {'deleted': suggestion_id}
+
+    @app.post('/api/bridge-suggestions/{suggestion_id}/promote')
+    def promote_bridge_suggestion(suggestion_id: str, body: dict = Body(default={})):
+        """Turn a suggestion into a formal bridge.
+
+        The formal bridge keeps the structure ADR-006 asks for, and it
+        remembers where it came from: which session, which suggestion, and
+        what evidence was behind it.
+        """
+        suggestion = s.suggestion(suggestion_id)
+        if suggestion is None:
+            raise HTTPException(404, '这条建议不存在。')
+        title = str(body.get('title') or suggestion.get('title') or '').strip()
+        hypothesis = str(body.get('hypothesis') or suggestion.get('detail') or '').strip()
+        if not title or not hypothesis:
+            raise HTTPException(422, '正式 Bridge 需要标题和假设陈述。')
+        saved = s.save_bridge({
+            'title': title,
+            'hypothesis': hypothesis,
+            'source_domain': str(body.get('source_domain') or ''),
+            'target_domain': str(body.get('target_domain') or ''),
+            'source_keys': suggestion.get('source_refs') or [],
+            'target_keys': suggestion.get('target_refs') or [],
+            'mappings': body.get('mappings') or [],
+            'status': 'pending',
+            'notes': body.get('notes') or '',
+            'session_id': suggestion.get('session_id') or '',
+        })
+        return saved
+
     @app.get('/api/bridges')
     def bridges():
         rows = s.bridges()
@@ -1260,6 +1449,45 @@ def create_app(gateway=None, analyzer=None, store=None):
     def snapshot_fingerprint(members):
         from .corpus import fingerprint as compute
         return compute([m.get('work_id', '') for m in members or [] if m.get('work_id')])
+
+    def run_bridge_explore(job_id, session_id, source, target, count):
+        """Ask the model what the two sides might be connected through.
+
+        The model's answer is checked before it is stored: a suggestion
+        that claims evidence and cannot quote it is downgraded. The rule is
+        the one ADR-011 makes a hard constraint, and it is the same rule
+        the reports' quotes are held to.
+        """
+        try:
+            s.job_update(job_id, status='running', progress='正在寻找可能的联系')
+            prompt = bridge_explore.build_prompt(source, target, count)
+            payload = a.call_json(prompt['task'], prompt['data'],
+                                  stage='bridge_explore', max_tokens=4000)
+            answer = bridge_explore.parse_response(payload)
+            source_text = '\n'.join(str(item.get('excerpt') or '') for item in source)
+            target_text = '\n'.join(str(item.get('excerpt') or '') for item in target)
+            suggestions = bridge_explore.normalize(answer, source_text, target_text)
+            stored = []
+            for item in suggestions:
+                row = s.save_suggestion({
+                    'session_id': session_id,
+                    'kind': item['kind'],
+                    'title': item['title'],
+                    'detail': item['detail'],
+                    'evidence_status': item['evidence_status'],
+                    'transformation': item['transformation'],
+                    'verdict': item['verdict'],
+                    'source_refs': item['source_refs'],
+                    'target_refs': item['target_refs'],
+                    'notes': item['notes'],
+                })
+                stored.append(row)
+            s.job_update(job_id, status='done', progress='找到 %d 条可能的联系' % len(stored),
+                         result={'suggestions': len(stored)})
+            return {'suggestions': stored}
+        except Exception as exc:
+            s.job_update(job_id, status='error', error=str(exc)[:400])
+            raise
 
     def run_review(job_id, body):
         try:
