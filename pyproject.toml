@@ -20,3 +20,8 @@ paper_roulette = ["static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# `pytest tests` does not put the working directory on sys.path the way
+# `python -m pytest` does, so on a checkout that has not been pip-installed
+# every test module fails to import `paper_roulette`. CI runs the bare
+# command, so the import path is declared here rather than left to chance.
+pythonpath = ["."]

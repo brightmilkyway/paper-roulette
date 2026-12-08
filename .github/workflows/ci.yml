@@ -98,6 +98,14 @@ jobs:
         # with it is the one the tests were written against.
         run: npx playwright install --with-deps chromium
 
+      - name: Install a CJK font
+        # The interface is Chinese. This image has no font with Chinese
+        # glyphs, so the word cloud is laid out against a fallback whose
+        # glyph widths differ, fewer words fit in the box, and the test that
+        # counts them fails for a reason that has nothing to do with the
+        # application. The same test passes on a machine that has the fonts.
+        run: sudo apt-get update && sudo apt-get install -y fonts-noto-cjk
+
       - name: Interface tests
         # The report is uploaded whether the run passed or failed: a failure
         # with a trace is worth more than a red cross.

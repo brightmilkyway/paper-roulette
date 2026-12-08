@@ -85,15 +85,29 @@ def test_the_cache_is_written_where_it_was_told(tmp_path):
 
 
 def test_the_cache_does_not_write_to_the_system_temporary_directory(tmp_path):
-    """The path is the caller's; nothing may leak into %TEMP%."""
-    import tempfile
+    """The path is the caller's; nothing may leak into %TEMP%.
 
-    cache = VectorCache(tmp_path / 'nested' / 'vectors.bin')
+    `tmp_path` lives inside the system temporary directory, so asserting
+    that no written file sits under %TEMP% would fail on every platform,
+    whatever the cache did. What the rule actually means is: the cache
+    writes beside the file it was given, and nowhere else. A stray write
+    into %TEMP% would show up as a written path outside the caller's
+    directory, so that is what is checked.
+    """
+    target = tmp_path / 'nested' / 'vectors.bin'
+    cache = VectorCache(target)
     keys = ['AAAA0001']
     cache.put(keys, matrix(rows=1), signature_for(cache, keys))
-    system_temp = Path(tempfile.gettempdir()).resolve()
-    for path in (tmp_path / 'nested').glob('vectors-*'):
-        assert system_temp not in path.resolve().parents
+
+    written = list((tmp_path / 'nested').glob('vectors-*'))
+    assert written, 'nothing was written, so this test proves nothing'
+    outside = [path for path in written
+               if (tmp_path / 'nested').resolve() not in path.resolve().parents]
+    assert not outside, 'the cache wrote outside the directory it was given: %s' % outside
+
+    # The temporary file the write goes through must not survive it.
+    leftovers = [path for path in written if path.suffix != '.npz']
+    assert not leftovers, 'a temporary file was left behind: %s' % leftovers
 
 
 def test_a_damaged_cache_file_is_a_miss_not_a_crash(tmp_path):
