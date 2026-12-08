@@ -195,8 +195,20 @@ def test_empty_headings_do_not_match():
 # --- the pass itself ----------------------------------------------------------
 
 def make_analyzer(handler):
+    """An analyzer wired to a mock transport, with no machine configuration.
+
+    The environment is given an endpoint and a key of its own rather than an
+    empty one. An empty environment does not isolate the analyzer: it falls
+    through to the settings page, then to the DeepSeek Harness profile at
+    ``~/.dsh``, and these tests then depend on a file that exists on the
+    developer's machine and nowhere else.
+    """
     client = httpx.Client(transport=httpx.MockTransport(handler))
-    return Analyzer(client=client, environ={})
+    return Analyzer(client=client, environ={
+        'PAPER_ROULETTE_AI_BASE_URL': 'https://mock.invalid/v1',
+        'PAPER_ROULETTE_AI_API_KEY': 'test-key',
+        'PAPER_ROULETTE_AI_MODEL': 'test-model',
+    })
 
 
 def reply(data, finish='stop'):

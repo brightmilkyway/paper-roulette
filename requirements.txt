@@ -6,6 +6,15 @@ pydantic>=2.7
 numpy>=1.26
 PyYAML>=6.0
 
+# Chinese word segmentation for the vocabulary bubbles. The application
+# degrades instead of failing without it — Chinese titles are skipped and the
+# interface says so — but the feature is a stated one, so it is a dependency
+# rather than something that happens to be installed on one machine.
+jieba>=0.42
+
 # The map's projection. Optional at runtime: the interface says the map
-# needs it rather than the application refusing to start.
+# needs it rather than the application refusing to start. `map_projection`
+# imports `umap` and falls back to a warning, so a missing install is a
+# smaller map, not a broken application.
 scikit-learn>=1.4
+umap-learn>=0.5

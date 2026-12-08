@@ -429,8 +429,16 @@ def test_umap_returns_coordinates_or_degrades_gracefully():
     assert coordinates.shape == (12, 2)
     assert np.isfinite(coordinates).all()
     if warnings:
+        # The degradation must name what it fell back to. Asserting that
+        # `explained` is empty was wrong: the MDS fallback returns MDS's own
+        # explained variance, which is a real number and useful to the reader,
+        # so the assertion could only ever hold on a machine that had umap
+        # installed — where this branch is not taken at all.
         assert any('MDS' in warning for warning in warnings)
-        assert len(explained) == 0
+        assert len(explained) == 2
+    else:
+        # With umap present there is no explained variance to report.
+        assert explained == []
 
 
 def test_umap_falls_back_to_mds_when_the_package_is_missing(monkeypatch):
