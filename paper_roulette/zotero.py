@@ -276,6 +276,29 @@ class ZoteroGateway:
             return list(data.get('notes') or [])
         return []
 
+    def notes_with_tag(self, tag: str, limit: int = 500) -> list:
+        """The notes carrying one tag.
+
+        The tool tags everything it writes, so this is how the reports it
+        wrote can be found again — including when the local record of
+        them is gone.
+        """
+        wanted = str(tag or '').strip()
+        if not wanted:
+            return []
+        out = []
+        for note in self.notes_of(limit=limit):
+            tags = note.get('tags') or []
+            names = []
+            for entry in tags:
+                if isinstance(entry, dict):
+                    names.append(str(entry.get('tag') or ''))
+                else:
+                    names.append(str(entry))
+            if wanted in names:
+                out.append(note)
+        return out
+
     def live_note_keys(self, limit: int = 500) -> set:
         """The note keys that are actually in the library.
 

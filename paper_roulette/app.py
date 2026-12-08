@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTex
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .store import Store
+from .store import Store, now
 from . import journals
 from . import item_types
 from . import words as words_module
@@ -980,6 +980,45 @@ def create_app(gateway=None, analyzer=None, store=None):
     def discoveries():
         return {'history': s.history(), 'feedback': s.feedback(), 'topics': s.topics(), 'reports': s.reports()}
 
+    @app.get('/api/reports/recoverable')
+    def recoverable_reports():
+        """The tool's notes that the local store does not know about.
+
+        The reports live in the user's library; the local store records
+        which ones. If the store is lost the reports are still there, and
+        the marker in each note says which report it is — so they can be
+        found again.
+
+        This only reads. It says what is in the library and what the local
+        store does not have, so the reader can decide what to do about it.
+        """
+        from . import attach
+        try:
+            notes = g.notes_with_tag(attach.TAG)
+        except Exception as exc:
+            raise HTTPException(503, '读不到 Zotero 的笔记：%s' % str(exc)[:160])
+        known = {str(row.get('id')) for row in s.reports()}
+        found = []
+        for note in notes or []:
+            body = ' '.join(str(note.get(field) or '') for field in ('text', 'note', 'html'))
+            report_id = attach.find_marker(body)
+            if not report_id:
+                continue
+            found.append({
+                'report_id': report_id,
+                'note_key': str(note.get('key') or ''),
+                'title': str(note.get('title') or '')[:200],
+                'known': report_id in known,
+            })
+        return {
+            'found': found,
+            'known_count': sum(1 for row in found if row['known']),
+            'unknown_count': sum(1 for row in found if not row['known']),
+            'message': ('在 Zotero 的「%s」标签下找到 %d 份报告，其中 %d 份本地记录里没有。'
+                        % (attach.TAG, len(found),
+                           sum(1 for row in found if not row['known']))),
+        }
+
     @app.get('/api/reports/{report_id}')
     def report_detail(report_id: str):
         """A report, with the material it was made from.
@@ -1219,8 +1258,12 @@ def create_app(gateway=None, analyzer=None, store=None):
             raise HTTPException(404, '探索会话不存在。')
         row['suggestions'] = s.suggestions(session_id)
         row['summary'] = bridge_explore.summarize(row['suggestions'])
+        annotations = row.get('annotations') or []
         for suggestion in row['suggestions']:
             suggestion['findings'] = s.findings(suggestion['id'])
+            # The questions asked about this one, and their answers.
+            suggestion['followups'] = [note for note in annotations
+                                      if note.get('suggestion_id') == suggestion['id']]
         return row
 
     @app.post('/api/bridge-sessions')
@@ -1367,6 +1410,39 @@ def create_app(gateway=None, analyzer=None, store=None):
             'status_note': note,
         })
 
+    @app.post('/api/bridge-suggestions/{suggestion_id}/followup')
+    def followup_bridge_suggestion(suggestion_id: str, body: dict = Body(default={})):
+        """Ask one question about one suggestion.
+
+        The question is chosen from a short list — the ones that come up
+        when a reader looks at a suggestion and wants to know more before
+        deciding whether it is worth keeping. The answer is kept beside
+        the suggestion.
+        """
+        from . import bridge_explore
+        suggestion = s.suggestion(suggestion_id)
+        if suggestion is None:
+            raise HTTPException(404, '这条建议不存在。')
+        if not a.status().get('ready'):
+            raise HTTPException(503, '当前 AI 配置不可用，请查看连接状态。')
+        question = str(body.get('question') or 'what_would_break_it')
+        if question not in bridge_explore.FOLLOWUP_QUESTIONS:
+            raise HTTPException(422, '不知道这个问题。')
+        session = s.session(suggestion.get('session_id') or '')
+        if session is None:
+            raise HTTPException(404, '这条建议所属的探索会话不存在。')
+        keys = list(suggestion.get('source_refs') or []) + list(suggestion.get('target_refs') or [])
+        if not app.state.job_slots.acquire(blocking=False):
+            raise HTTPException(429, '已有 4 个任务在运行或排队，请等其中一个完成。')
+        try:
+            job_id = s.create_job('bridge')
+            app.state.pool.submit(_with_slot(app, run_bridge_followup),
+                                  job_id, suggestion_id, suggestion, keys, question)
+        except Exception:
+            app.state.job_slots.release()
+            raise
+        return {'job_id': job_id}
+
     @app.get('/api/bridge-findings')
     def bridge_findings(suggestion_id: str = ''):
         return {'findings': s.findings(suggestion_id or None)}
@@ -1430,6 +1506,19 @@ def create_app(gateway=None, analyzer=None, store=None):
         hypothesis = str(body.get('hypothesis') or suggestion.get('detail') or '').strip()
         if not title or not hypothesis:
             raise HTTPException(422, '正式 Bridge 需要标题和假设陈述。')
+        # The kind of the suggestion says where the formalisation starts:
+        # a structural similarity begins with the structure, a mechanism
+        # transfer with the mechanism.
+        from .bridge_explore import SUGGESTION_KINDS
+        kind = str(suggestion.get('kind') or '')
+        starting_slot = {
+            'structural_similarity': 'structure',
+            'mechanism_transfer': 'process',
+            'method_transfer': 'process',
+            'scale_shift': 'constraint',
+            'concept_conflict': 'concept',
+            'reverse_transfer': 'structure',
+        }.get(kind, 'structure')
         saved = s.save_bridge({
             'title': title,
             'hypothesis': hypothesis,
@@ -1442,6 +1531,18 @@ def create_app(gateway=None, analyzer=None, store=None):
             'notes': body.get('notes') or '',
             'session_id': suggestion.get('session_id') or '',
         })
+        # What the formalisation has to work on: what the suggestion said,
+        # and where to start.
+        saved['draft'] = {
+            'suggestion_id': suggestion_id,
+            'suggestion_kind': kind,
+            'suggestion_kind_label': SUGGESTION_KINDS.get(kind, ''),
+            'detail': str(suggestion.get('detail') or ''),
+            'evidence_status': str(suggestion.get('evidence_status') or ''),
+            'transformation': str(suggestion.get('transformation') or ''),
+            'verdict': str(suggestion.get('verdict') or ''),
+            'starting_slot': starting_slot,
+        }
         return saved
 
     @app.get('/api/bridges')
@@ -1681,6 +1782,47 @@ def create_app(gateway=None, analyzer=None, store=None):
                 entry['coverage'] = 'abstract' if entry['text'] else 'metadata'
             material.append(entry)
         return material
+
+    def run_bridge_followup(job_id, suggestion_id, suggestion, keys, question):
+        """Ask one question about one suggestion.
+
+        The answer is checked the way the findings are checked: a claim
+        about the literature needs a quotation. An answer that cannot be
+        shown is kept, but it says so.
+        """
+        from . import bridge_explore
+        try:
+            s.job_update(job_id, status='running', progress='正在读材料')
+            material = challenge_material(keys)
+            prompt = bridge_explore.build_followup_prompt(suggestion, material, question)
+            payload = a.call_json(prompt['task'], prompt['data'],
+                                  stage='bridge_followup', max_tokens=4000)
+            material_text = '\n'.join(str(item.get('text') or item.get('excerpt') or '')
+                                       for item in material)
+            result = bridge_explore.normalize_followup(payload, material_text)
+            # The follow-ups live in the session's annotations, keyed by the
+            # suggestion they are about.
+            session = s.session(suggestion.get('session_id') or '')
+            annotations = list((session or {}).get('annotations') or [])
+            annotations.append({
+                'suggestion_id': suggestion_id,
+                'question': question,
+                'question_label': bridge_explore.FOLLOWUP_QUESTIONS.get(question, question),
+                'answer': result['answer'],
+                'quotes': result['quotes'],
+                'established': result['established'],
+                'sufficient': result['sufficient'],
+                'created': now(),
+            })
+            if session is not None:
+                s.save_session({'id': session['id'], 'annotations': annotations})
+            s.job_update(job_id, status='completed',
+                         progress='已回答' if result['sufficient'] else '材料不足以回答',
+                         result={'sufficient': result['sufficient']})
+            return result
+        except Exception as exc:
+            s.job_update(job_id, status='error', error=str(exc)[:400])
+            raise
 
     def run_bridge_challenge(job_id, suggestion_id, title, detail, keys, count):
         """Ask the model to try to break the transfer.

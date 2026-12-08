@@ -62,6 +62,12 @@ async function renderSettings(){
     +`<section class="box"><div class="actions"><button id="save-settings" class="primary">保存设置</button><button id="test-settings" class="secondary">测试 AI 连接</button><button id="reload-settings" class="link-button">放弃改动</button></div><p class="helper" id="settings-status"></p></section>`
     // Index maintenance lives here rather than on the home page: it is
     // something you come and do, not something to start an exploration with.
+    +`<section class="box recover-card" id="recover-card">
+      <div><span class="section-kicker">IN ZOTERO</span><h2>找回写进 Zotero 的报告</h2>
+      <p class="helper">报告会写进你的文献库，每条笔记里带着一个标记。如果本地的记录丢了（比如换了机器），可以在这里按标记找回它们。这一步只读，不改任何东西。</p>
+      <p class="helper" id="recover-note">还没有查。</p></div>
+      <div class="actions"><button id="recover-run" class="secondary">查一遍 Zotero</button></div>
+    </section>`
     +`<section class="box index-card" id="index-card"><div><span class="section-kicker">SEMANTIC INDEX</span><h2>语义索引</h2><p class="helper" id="index-info">正在读取索引状态…</p></div><div class="actions"><button id="index-update" class="secondary">更新索引</button><button id="index-rebuild" class="link-button">整库重建（很慢）</button></div></section>`;
   $('#save-settings').onclick=action(async()=>{
     const values={};
@@ -195,8 +201,34 @@ const discoveries=await api('/discoveries');
 // One recent encounter, not three: the home page is for starting, and the
 // record of what happened belongs in My Discoveries.
 const keys=[...new Set(discoveries.history.filter(h=>h.kind==='draw').map(h=>h.paper_key))];// The recent draws are kept, because the paper entrance opens on the last one: "from a paper I have" means the one from five minutes ago.
-state.recentKeys=keys.slice(0,5);renderMode();$('#draw').onclick=action(drawPaper);const papers=keys.slice(0,1).map(k=>state.papers.find(p=>p.key===k)).filter(Boolean);$('#recent-papers').innerHTML=papers.length?papers.map(card).join(''):empty('还没有偶遇记录。抽一篇论文，让探索开始。');bindCards($('#recent-papers'));}
+state.recentKeys=keys.slice(0,5);renderMode();bindRecoverCard();$('#draw').onclick=action(drawPaper);const papers=keys.slice(0,1).map(k=>state.papers.find(p=>p.key===k)).filter(Boolean);$('#recent-papers').innerHTML=papers.length?papers.map(card).join(''):empty('还没有偶遇记录。抽一篇论文，让探索开始。');bindCards($('#recent-papers'));}
 async function loadIndexInfo(){const info=$('#index-info');if(!info)return;try{const s=await api('/index/status');if(!s.available){info.textContent='索引状态不可用：'+(s.error||'未知原因');return}const parts=[(s.documents||'?')+' 个文本块','模型 '+(s.model||'?')];if(s.last_update)parts.push('上次更新 '+String(s.last_update).slice(0,19).replace('T',' '));if(s.running)parts.push('有更新正在进行');info.innerHTML=esc(parts.join(' · '))+'<br><span class="coverage">新入库的文献需更新索引后才能被语义检索召回；更新只处理新增与变更的条目。</span>'}catch(e){info.textContent='读取索引状态失败：'+e.message}}
+function bindRecoverCard(){
+  const button=$('#recover-run');
+  const note=$('#recover-note');
+  if(!button||!note)return;
+  button.onclick=action(async()=>{
+    button.disabled=true;
+    button.textContent='正在查…';
+    note.textContent='正在读 Zotero 里的笔记…';
+    try{
+      const result=await api('/reports/recoverable');
+      note.textContent=result.message||'';
+      const unknown=(result.found||[]).filter(row=>!row.known);
+      if(unknown.length){
+        const list=document.createElement('div');
+        list.className='recover-list';
+        list.innerHTML=unknown.map(row=>`<div class="recover-row"><span>${esc(row.title||row.note_key)}</span><span class="tiny-tag">${esc(row.report_id)}</span></div>`).join('');
+        note.appendChild(list);
+      }
+    }catch(error){
+      note.textContent=error.message;
+    }
+    button.disabled=false;
+    button.textContent='查一遍 Zotero';
+  });
+}
+
 function bindIndexCard(){loadIndexInfo();const run=async force=>{if(!confirm(force?'整库重建会重新嵌入全部条目，非常慢（可能 20 分钟以上）并消耗嵌入额度。确定继续？':'将更新语义索引（只处理新增与变更的条目）。确定继续？'))return;const r=await api('/index/update',{confirm:true,force});notice('索引更新已开始，进度显示在卡片里。');watchJob(r.job_id,'#index-info','#index-info')};const u=$('#index-update'),b=$('#index-rebuild');if(u)u.onclick=action(()=>run(false));if(b)b.onclick=action(()=>run(true))}
 function typePicker(rows, selected){
   if(!rows||!rows.length)return '<p class="helper">这个范围内没有可按类型区分的文献。</p>';
@@ -777,7 +809,7 @@ const renderShelf=async()=>{const data=await api('/picks');const rows=data.picks
 $('#subscribe').onclick=action(async()=>{await api('/subscriptions',{name:$('#journal-name').value,url:$('#journal-url').value,issn:$('#journal-issn').value});notice('订阅已添加。');await renderSubs()});await renderSubs();await renderShelf();}
 window.addEventListener('hashchange',()=>route().catch(e=>notice(e.message,true)));
 $('#connection').onclick=action(async()=>{$('#status-content').textContent='正在检查…';$('#status-dialog').showModal();const status=await api('/status');$('#status-content').textContent=JSON.stringify(status,null,2)});$('#close-status').onclick=()=>$('#status-dialog').close();$('#refresh-library').onclick=action(async()=>{await loadLibrary(true);notice('文献库已刷新。');await route()});
-(async()=>{try{const bootstrap=await api('/bootstrap');state.token=bootstrap.token;state.ai=bootstrap.ai;$('#content').innerHTML='<p class="loading"><span class="spinner"></span>连接 Zotero，读取文献与合集…</p>';await loadLibrary();await route()}catch(error){notice(error.message,true);$('#content').innerHTML=empty('无法读取文献库。点击左下角「查看连接状态」，修复后刷新页面。')}})();
+(async()=>{try{const bootstrap=await api('/bootstrap');state.token=bootstrap.token;state.ai=bootstrap.ai;$('#content').innerHTML='<p class="loading"><span class="spinner"></span>连接 Zotero，读取文献与合集…</p>';await loadLibrary();await route()}catch(error){notice(error.message+'（'+(error.stack||'').split('\n')[1]+'）',true);console.error('[Paper Roulette] 启动失败',error);$('#content').innerHTML=empty('页面没有加载完：'+error.message)}})();
 
 /* ---------------------------------------------------------------- bridge lab */
 
@@ -1062,6 +1094,64 @@ async function renderBridgeWorkspace(){
   });
 
   // --- the suggestions -----------------------------------------------------
+  // --- the follow-up --------------------------------------------------------
+  $('#bridge-suggestions').querySelectorAll('[data-followup-ask]').forEach(button=>button.onclick=action(async()=>{
+    const id=button.dataset.followupAsk;
+    const select=document.querySelector('[data-followup-question="'+id+'"]');
+    const question=select?select.value:'what_would_break_it';
+    button.disabled=true;
+    button.textContent='正在想…';
+    try{
+      const started=await api('/bridge-suggestions/'+id+'/followup',{question});
+      watchJob(started.job_id,null,null,null,async()=>{
+        await renderBridgeWorkspace();
+      });
+    }catch(error){
+      notice(error.message,true);
+      button.disabled=false;
+      button.textContent='问';
+    }
+  }));
+
+  // --- the Develop panel ---------------------------------------------------
+  $('#bridge-suggestions').querySelectorAll('[data-develop-add]').forEach(button=>button.onclick=action(async()=>{
+    const id=button.dataset.developAdd;
+    const host=document.querySelector('[data-develop="'+id+'"] .develop-mappings');
+    if(!host)return;
+    const rows=host.querySelectorAll('.develop-mapping').length;
+    const suggestion=(suggestions||[]).find(x=>x.id===id)||{};
+    const kind=suggestion.kind||'';
+    const starting={
+      structural_similarity:'input', mechanism_transfer:'process',
+      method_transfer:'process', scale_shift:'constraint',
+      concept_conflict:'agent', reverse_transfer:'input',
+    }[kind]||'input';
+    host.insertAdjacentHTML('beforeend',developMappingRow(rows,starting,kind,suggestion));
+  }));
+
+  $('#bridge-suggestions').querySelectorAll('[data-develop-save]').forEach(button=>button.onclick=action(async()=>{
+    const id=button.dataset.developSave;
+    const suggestion=(suggestions||[]).find(x=>x.id===id)||{};
+    const host=document.querySelector('[data-develop="'+id+'"]');
+    if(!host)return;
+    const mappings=[...host.querySelectorAll('.develop-mapping')].map(row=>{
+      const get=(name)=>{const field=row.querySelector('[data-field="'+name+'"]');return field?field.value:'';};
+      return {
+        source_slot:get('source_slot'), target_slot:get('target_slot'),
+        verdict:get('verdict'), transformation:get('transformation'),
+        rationale:get('rationale'),
+      };
+    }).filter(row=>row.rationale.trim()||row.verdict);
+    if(!mappings.length){notice('至少写一条对应：源领域的哪一部分，对应目标领域的哪一部分。');return;}
+    const created=await api('/bridge-suggestions/'+id+'/promote',{
+      title:suggestion.title||'新的跨界线索',
+      hypothesis:suggestion.detail||suggestion.title||'',
+      mappings,
+    });
+    notice('已存为正式线索：'+created.title);
+    await renderBridges();
+  }));
+
   $('#bridge-suggestions').querySelectorAll('[data-keep-suggestion]').forEach(button=>button.onclick=action(async()=>{
     const id=button.dataset.keepSuggestion;
     const current=(suggestions.find(x=>x.id===id)||{}).notes||'';
@@ -1104,6 +1194,11 @@ async function renderBridgeWorkspace(){
   }));
 }
 
+const BRIDGE_FOLLOWUPS=[['what_would_break_it','什么情况下这条联系不成立？'],
+  ['which_paper_needed','要检验它，需要读哪一篇？'],
+  ['how_different','它和别的联系有什么不同？'],
+  ['what_it_assumes','它假定了什么？'],
+  ['narrower_version','有没有更弱但仍然成立的版本？']];
 const BRIDGE_CHALLENGE_KINDS=[['counterexample','反例'],['alternative_explanation','替代解释'],
   ['boundary','适用边界'],['weaker_version','更弱但仍成立的版本']];
 const BRIDGE_CHALLENGE_OUTCOMES={refuted:'迁移不成立',narrowed:'成立，但比原先窄',
@@ -1135,6 +1230,79 @@ function challengeCard(suggestion){
   </div>`;
 }
 
+function followupPanel(suggestion){
+  // Asking about a suggestion. The answers are kept beside the
+  // suggestion: a question asked and an answer thrown away is a question
+  // not asked. An answer that could not be shown against the material
+  // says so — which is different from an answer that was not given.
+  const answers=suggestion.followups||[];
+  return `<div class="followup" data-followup="${esc(suggestion.id)}">
+    <div class="develop-head"><strong>问它一句</strong>
+      <select data-followup-question="${esc(suggestion.id)}">
+        ${BRIDGE_FOLLOWUPS.map(([value,label])=>`<option value="${value}">${esc(label)}</option>`).join('')}
+      </select>
+      <button class="link-button" data-followup-ask="${esc(suggestion.id)}">问</button>
+    </div>
+    ${answers.length?`<div class="followup-answers">${answers.map(answer=>`
+      <div class="followup-answer${answer.sufficient?'':' thin'}">
+        <div class="followup-question">${esc(answer.question_label||answer.question||'')}</div>
+        <p>${esc(answer.answer||'')}</p>
+        ${answer.quotes&&answer.quotes.length?`<div class="finding-quotes">${answer.quotes.map(q=>`<blockquote>${esc(q)}</blockquote>`).join('')}</div>`:''}
+        ${answer.sufficient?'':'<span class="finding-unproven">材料不足以支持这个回答</span>'}
+      </div>`).join('')}</div>`:''}
+  </div>`;
+}
+
+function developPanel(suggestion){
+  // The Develop stage: turning a suggestion into a formal bridge. The
+  // mapping rows are the same ones the manual form uses, so the work
+  // happens in one place. What is different is that the reader arrives
+  // here from a suggestion, and the suggestion already says what kind of
+  // contact it is — so the first row starts at the slot that kind points
+  // at.
+  const kind=suggestion.kind||'';
+  const starting={
+    structural_similarity:'input', mechanism_transfer:'process',
+    method_transfer:'process', scale_shift:'constraint',
+    concept_conflict:'agent', reverse_transfer:'input',
+  }[kind]||'input';
+  const sourceRefs=(suggestion.source_refs||[]).map(k=>`<span class="develop-ref">${esc(k)}</span>`).join('');
+  const targetRefs=(suggestion.target_refs||[]).map(k=>`<span class="develop-ref">${esc(k)}</span>`).join('');
+  return `<div class="develop" data-develop="${esc(suggestion.id)}">
+    <div class="develop-head"><strong>把它正式化</strong>
+      <span class="helper">逐格写明：源领域的哪一部分，对应目标领域的哪一部分，迁移究竟改变了什么。</span></div>
+    <div class="develop-sides">
+      <div><span class="develop-side-label">源</span>${sourceRefs||'<span class="helper">（没有关联文献）</span>'}</div>
+      <div><span class="develop-side-label">目标</span>${targetRefs||'<span class="helper">（没有关联文献）</span>'}</div>
+    </div>
+    <div class="develop-mappings">${developMappingRow(0,starting,kind,suggestion)}</div>
+    <div class="develop-actions">
+      <button class="link-button" data-develop-add="${esc(suggestion.id)}">＋ 加一条对应</button>
+      <button class="secondary" data-develop-save="${esc(suggestion.id)}">存为正式线索</button>
+    </div>
+  </div>`;
+}
+
+function developMappingRow(index,starting,kind,suggestion){
+  const slot=(value)=>BRIDGE_SLOTS.map(s=>`<option value="${s[0]}"${s[0]===value?' selected':''}>${s[1]}</option>`).join('');
+  const verdict=(value)=>BRIDGE_VERDICTS.map(s=>`<option value="${s[0]}"${s[0]===value?' selected':''}>${s[1]}</option>`).join('');
+  const transform=(value)=>BRIDGE_TRANSFORMS.map(s=>`<option value="${s[0]}"${s[0]===value?' selected':''}>${s[1]}</option>`).join('');
+  // The suggestion's own transformation and verdict are the starting point:
+  // the model said what it thought, and the reader changes it if they
+  // disagree.
+  const suggestedTransform=(suggestion&&suggestion.transformation)||'';
+  const suggestedVerdict=(suggestion&&suggestion.verdict)||'';
+  return `<div class="develop-mapping" data-develop-row="${index}">
+    <div class="fields-row">
+      <label class="field small">源结构<select data-field="source_slot">${slot(starting)}</select></label>
+      <label class="field small">目标结构<select data-field="target_slot">${slot(starting)}</select></label>
+      <label class="field small">判定<select data-field="verdict">${verdict(suggestedVerdict)}</select></label>
+      <label class="field small">变换<select data-field="transformation">${transform(suggestedTransform)}</select></label>
+    </div>
+    <label class="field small">理由<textarea data-field="rationale" rows="2" placeholder="为什么能这样对应？依据是什么？">${esc((suggestion&&suggestion.detail)||'')}</textarea></label>
+  </div>`;
+}
+
 function suggestionCard(suggestion){
   return `<article class="suggestion-card" data-suggestion="${esc(suggestion.id)}">
     <div class="suggestion-head"><span class="suggestion-kind">${esc(bridgeKindLabel(suggestion.kind))}</span>
@@ -1148,6 +1316,8 @@ function suggestionCard(suggestion){
     ${suggestion.status_note?`<p class="suggestion-note">${esc(suggestion.status_note)}</p>`:''}
     ${suggestion.notes?`<p class="suggestion-note">${esc(suggestion.notes)}</p>`:''}
     ${challengeCard(suggestion)}
+    ${followupPanel(suggestion)}
+    ${developPanel(suggestion)}
     <div class="suggestion-actions">
       <label class="field small">证据状态<select data-set-status="${esc(suggestion.id)}">
         ${BRIDGE_EVIDENCE.map(([value,label])=>`<option value="${value}"${suggestion.evidence_status===value?' selected':''}>${label}</option>`).join('')}

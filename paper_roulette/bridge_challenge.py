@@ -27,6 +27,11 @@ from __future__ import annotations
 
 import re
 
+#: The quotation check lives in bridge_explore: the follow-up needs the
+#: same rule — a claim about the literature needs a quotation that is in
+#: the material — and two copies of a rule is two rules.
+from .bridge_explore import _any_in_material
+
 #: What the stage can come back with.
 CHALLENGE_KINDS = {
     'counterexample': '反例',
@@ -88,6 +93,8 @@ def build_prompt(hypothesis, material, count=4):
                               count=max(1, min(int(count or 4), 10))),
         'data': {
             'system': _SYSTEM,
+            # Which question this is — see bridge_explore.
+            'question_kind': 'challenge',
             'hypothesis': str(hypothesis or '').strip()[:4000],
             'material': [
                 {'key': item.get('key', ''), 'title': item.get('title', ''),
@@ -165,19 +172,6 @@ def _quotes(item) -> list:
     if not isinstance(raw, list):
         return []
     return [str(q).strip() for q in raw if str(q).strip()][:12]
-
-
-def _any_in_material(quotes, material_text) -> bool:
-    haystack = re.sub(r'\s+', '', material_text or '')
-    if not haystack:
-        return False
-    for quote in quotes:
-        needle = re.sub(r'\s+', '', quote)
-        if len(needle) >= 6 and needle in haystack:
-            return True
-    return False
-
-
 def summarize(result) -> dict:
     """How the challenge turned out, for the panel's header."""
     findings = (result or {}).get('findings') or []

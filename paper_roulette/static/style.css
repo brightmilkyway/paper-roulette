@@ -217,3 +217,30 @@
 .branch-note{font-size:11px;color:#4d5545;margin:3px 0 0;white-space:pre-wrap}
 .branch-members{display:flex;flex-wrap:wrap;gap:5px;margin-top:5px}
 .branch-member{font-size:10px;color:#5c6749;background:#eef2e6;border-radius:3px;padding:1px 6px}
+
+/* --- the Develop stage: formalising a suggestion -------------------------- */
+.develop{margin:10px 0 4px;padding:10px 12px;border:1px solid #e2e6da;border-radius:8px;background:#fbfcf8}
+.develop-head{display:flex;align-items:baseline;gap:9px;flex-wrap:wrap;margin-bottom:8px}
+.develop-head strong{font-size:12px}
+.develop-sides{display:flex;gap:14px;flex-wrap:wrap;font-size:10.5px;color:#7a816e;margin-bottom:8px}
+.develop-side-label{display:inline-block;margin-right:5px;padding:0 5px;border-radius:3px;background:#eef2e6;color:#5c6749}
+.develop-ref{font-family:ui-monospace,Consolas,monospace;font-size:10px;color:#5c6749;margin-right:4px}
+.develop-mapping{padding:7px 0;border-top:1px dotted #e2e6da}
+.develop-mapping:first-child{border-top:0}
+.develop-actions{display:flex;gap:8px;align-items:center;margin-top:7px}
+
+/* --- asking about a suggestion ------------------------------------------- */
+.followup{margin:8px 0 4px;padding:8px 11px;border:1px solid #e6e9de;border-radius:8px;background:#fdfefb}
+.followup .develop-head{gap:8px}
+.followup select{font-size:11px;padding:3px 5px;flex:1 1 auto;min-width:0}
+.followup-answers{margin-top:7px;display:flex;flex-direction:column;gap:6px}
+.followup-answer{border-left:2px solid #c3d3ae;padding:4px 0 4px 9px}
+.followup-answer.thin{border-left-color:#d9c9a8}
+.followup-question{font-size:10.5px;color:#6b7359;margin-bottom:2px}
+.followup-answer p{font-size:11px;color:#4d5545;margin:2px 0;white-space:pre-wrap}
+
+/* --- finding the tool's own notes again ---------------------------------- */
+.recover-card{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-top:16px}
+.recover-card h2{font-size:15px;margin:2px 0 5px}
+.recover-list{margin-top:7px;display:flex;flex-direction:column;gap:4px}
+.recover-row{display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:11px;color:#4d5545;padding:3px 0}

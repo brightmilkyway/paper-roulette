@@ -136,6 +136,10 @@ def build_prompt(source_material: list, target_material: list, count: int = 5) -
             # so the wording that constrains the answer travels with the
             # material.
             'system': _SYSTEM,
+            # Which question this is, told by the data rather than by the
+            # wording: changing how a prompt reads must not change what it
+            # is.
+            'question_kind': 'explore',
             'source': [str(item.get('title') or '') for item in source_material],
             'target': [str(item.get('title') or '') for item in target_material],
         },
@@ -198,6 +202,23 @@ def normalize(payload: dict, source_text: str = '', target_text: str = '') -> li
             'notes': notes,
         })
     return out
+
+
+def _any_in_material(quotes, material_text) -> bool:
+    """Whether any of the quotations is in the material.
+
+    Whitespace is squeezed on both sides: the material arrives with line
+    breaks in it and the model does not always keep them, and a quotation
+    that differs only in its line breaks is the same quotation.
+    """
+    haystack = re.sub(r'\s+', '', material_text or '')
+    if not haystack:
+        return False
+    for quote in quotes:
+        needle = re.sub(r'\s+', '', quote)
+        if len(needle) >= 6 and needle in haystack:
+            return True
+    return False
 
 
 def _quotes(item: dict) -> list:
@@ -280,3 +301,90 @@ def _count_by(suggestions: list, field: str) -> dict:
         value = str(item.get(field) or '')
         counts[value] = counts.get(value, 0) + 1
     return counts
+
+
+#: The questions a follow-up may ask. They are the ones that come up when
+#: a reader looks at a suggestion and wants to know more before deciding
+#: whether it is worth keeping.
+FOLLOWUP_QUESTIONS = {
+    'what_would_break_it': '什么情况下这条联系不成立？',
+    'which_paper_needed': '要检验它，需要读哪一篇？',
+    'how_different': '它和别的联系有什么不同？',
+    'what_it_assumes': '它假定了什么？',
+    'narrower_version': '有没有更弱但仍然成立的版本？',
+}
+
+
+def build_followup_prompt(suggestion, material, question_key):
+    """The prompt for a question asked about one suggestion."""
+    key = question_key if question_key in FOLLOWUP_QUESTIONS else 'what_would_break_it'
+    question = FOLLOWUP_QUESTIONS[key]
+    return {
+        'system': _SYSTEM_FOLLOWUP,
+        'task': """对方提出了一条跨领域的联系，要问它一个问题。
+
+这条联系：
+- 类型：%s
+- 标题：%s
+- 内容：%s
+- 证据状态：%s
+- 判定：%s
+
+要问的问题：**%s**
+
+材料：
+
+%s
+
+请据材料回答这个问题。要求：
+1. **每一条断言都要逐字引用材料里的句子**，并标明是哪一篇的。找不到引文就不要断言。
+2. 如果材料不足以回答，就说「材料不足以回答」，并说清缺的是什么。**不要为了给答案而编。**
+3. 回答用中文。引用原文不要改写。""" % (
+            SUGGESTION_KINDS.get(str(suggestion.get('kind') or ''), '联系'),
+            str(suggestion.get('title') or '')[:300],
+            str(suggestion.get('detail') or '')[:2000],
+            EVIDENCE_STATUSES.get(str(suggestion.get('evidence_status') or ''), '未知'),
+            VERDICTS.get(str(suggestion.get('verdict') or ''), '未知'),
+            question, _block('材料', material)),
+        'data': {
+            'system': _SYSTEM_FOLLOWUP,
+            'question_kind': 'followup',
+            'question': question,
+            'question_key': key,
+            'suggestion': {
+                'title': str(suggestion.get('title') or ''),
+                'detail': str(suggestion.get('detail') or ''),
+                'kind': str(suggestion.get('kind') or ''),
+            },
+            'material': [
+                {'key': item.get('key', ''), 'title': item.get('title', ''),
+                 'pages': item.get('pages', ''), 'text': str(item.get('text') or '')[:6000]}
+                for item in material or []
+            ],
+        },
+    }
+
+
+_SYSTEM_FOLLOWUP = """你在回答关于**一条具体联系**的问题，不是提出新的联系。
+
+对方已经看了一条联系，现在问一个关于它的问题。你的回答必须能被材料支持：
+每一条断言都要逐字引用材料里的句子，并标明是哪一篇的。
+
+材料不足以回答时，就直接说「材料不足以回答」，并说清缺的是什么。**回答不出来比编一个答案有用。**"""
+
+
+def normalize_followup(payload, material_text='') -> dict:
+    """The answer, checked the way the findings are checked."""
+    raw = payload.get('answer') if isinstance(payload, dict) else None
+    if isinstance(raw, list):
+        parts = [str(item).strip() for item in raw if str(item).strip()]
+        raw = '\n'.join(parts)
+    answer = str(raw or '').strip()
+    quotes = _quotes(payload) if isinstance(payload, dict) else []
+    established = bool(quotes) and _any_in_material(quotes, material_text)
+    return {
+        'answer': answer[:8000],
+        'quotes': quotes,
+        'established': established,
+        'sufficient': bool(answer) and established,
+    }

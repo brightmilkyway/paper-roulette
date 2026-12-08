@@ -423,6 +423,59 @@ class DemoGateway:
         self._by_key = {paper["key"]: paper for paper in DEMO_PAPERS}
 
     # -- 读取 ---------------------------------------------------------------
+    def notes_of(self, item_key: str = None, limit: int = 100) -> list:
+        """The synthetic notes.
+
+        The demo's notes exist so that the report writeback can be
+        demonstrated: the write goes to a list in memory, and reading it
+        back shows the note the tool would have written.
+        """
+        notes = list(getattr(self, '_notes', []) or [])
+        if item_key:
+            notes = [note for note in notes if note.get('parentItem') == item_key]
+        return notes[:int(limit)]
+
+    def notes_with_tag(self, tag: str, limit: int = 500) -> list:
+        """The synthetic notes carrying one tag."""
+        wanted = str(tag or '').strip()
+        out = []
+        for note in self.notes_of(limit=limit):
+            names = []
+            for entry in (note.get('tags') or []):
+                names.append(str(entry.get('tag') if isinstance(entry, dict) else entry))
+            if wanted in names:
+                out.append(note)
+        return out
+
+    def write_note(self, key: str, title: str, body: str, tags=None):
+        """Write or update one synthetic note.
+
+        The shape is the one the real gateway takes, so the code above
+        this one cannot tell the difference.
+        """
+        from . import attach
+        notes = list(getattr(self, '_notes', []) or [])
+        marker = attach.MARKER % str(key)
+        record = {
+            'key': 'DEMONOTE%s' % str(len(notes) + 1).zfill(4),
+            'title': str(title or '')[:120],
+            'text': str(body or ''),
+            'html': '<p>' + str(body or '').replace('\n', '</p><p>') + '</p>',
+            'tags': [{'tag': str(tag)} for tag in (tags or [])],
+            'parentItem': None,
+            'marker': marker,
+        }
+        replaced = False
+        for index, note in enumerate(notes):
+            if note.get('marker') == marker:
+                notes[index] = record
+                replaced = True
+                break
+        if not replaced:
+            notes.append(record)
+        self._notes = notes
+        return record
+
     def items(self, refresh: bool = False) -> list[dict]:
         return [copy.deepcopy(paper) for paper in DEMO_PAPERS]
 
@@ -824,10 +877,11 @@ class DemoAnalyzer:
                     return part
             return ""
 
-        # Which question this is, told by the data rather than by the
-        # wording: the challenge prompt carries the material it is
-        # challenging against, the explore prompt carries the two sides.
-        if isinstance(data, dict) and data.get("material"):
+        # Which question this is. The prompt says so in its data, because
+        # three questions share this one call and the wording is not a
+        # reliable signal.
+        kind = data.get("question_kind") if isinstance(data, dict) else None
+        if kind == "challenge":
             found = quote()
             findings = [{
                 "kind": "boundary",
@@ -840,6 +894,15 @@ class DemoAnalyzer:
             }]
             return {"findings": findings, "outcome": "narrowed",
                     "summary": "演示模式：这是一次模拟的检验，没有真实结论。"}
+        if kind == "followup":
+            # One question about one suggestion. The answer is kept, and it
+            # says whether it could be shown against the material.
+            found = quote()
+            return {
+                "answer": ("演示模式：这是对这条联系的一次模拟回答，没有真实结论。"
+                           + ("材料里能找到这样一句话：" + found if found else "")),
+                "quotes": [found] if found else [],
+            }
         suggestions = []
         for index, item in enumerate(material[:3]):
             if isinstance(item, dict):
