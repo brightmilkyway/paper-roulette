@@ -47,20 +47,12 @@ CHECK_SECTION = '结构之外的必要核对'
 STRUCTURE_MIN_STEPS = 3
 STRUCTURE_MAX_STEPS = 8
 
-#: The rhetorical roles of Argumentative Zoning (Teufel 1999; Teufel &
-#: Moens 2002), with the gloss each one carries. A step's own name is
-#: specific to its paper and cannot be compared with anything; its role
-#: can, because the vocabulary is small, fixed and was validated by
-#: independent coders across disciplines.
-AZ_ROLES = {
-    'BACKGROUND': '公认背景',
-    'OTHER': '他人工作',
-    'OWN': '本文自己的工作',
-    'AIM': '本文的研究目标',
-    'CONTRAST': '与他作对比或指出分歧',
-    'BASIS': '认同或延续他人工作',
-    'TEXTUAL': '说明章节结构',
-}
+#: The role each step of a paper's argument is doing, in this project's own
+#: vocabulary. `argument_roles` owns the definitions; see
+#: docs/compliance-remediation.md for why the earlier borrowed label set was
+#: replaced and docs/ADR-019.md for the decision.
+from .argument_roles import (STEP_ROLES, STEP_ROLE_SPECS, STEP_ROLE_FAMILIES,
+                             UNKNOWN_ROLE, normalise_role, describe as describe_role)
 
 STRUCTURE_TASK = (
     '你要还原**这篇论文自己的论证结构**——它分几步推进、每一步在做什么。'
@@ -75,10 +67,17 @@ STRUCTURE_TASK = (
     '\n3. does 用一句话说明这一步做了什么，以及它在整篇论证里承担什么。'
     '\n4. 只依据给你的材料。看不出来就少给几步，不要凑数。'
     '\n5. 材料看不出结构时（例如只有摘要），is_structured 返回 false、steps 返回空列表。'
-    '\n6. 每一步再给一个 role，只能取下列之一（这是论证修辞角色的通用分类，不要自造）：\n'
-    + '\n'.join('   %s = %s' % (role, gloss) for role, gloss in AZ_ROLES.items())
+    '\n6. 每一步再给一个 role（这是本工具的论证功能分类，不要自造，也不要用别的分类体系的标签）。'
+    '先判断这一步在论文的论证里担的是哪一类事，再在这一类里选具体角色：\n'
+    + '\n'.join('   %s（%s）：%s' % (family_name, family, ' / '.join(roles))
+                for family, family_name, roles in STEP_ROLE_FAMILIES)
+    + '\n  取值与含义：\n'
+    + '\n'.join('   %s = %s' % (role, spec['name'])
+                for _, _, roles in STEP_ROLE_FAMILIES
+                for role, spec in ((r, STEP_ROLE_SPECS[r]) for r in roles))
+    + '\n  心里拿不准时，先问「这一步是在立题、立论、检验，还是收束」，再在那一族里选。'
     + '\n\n只返回 JSON：{"is_structured": true, "steps": '
-    '[{"name": "步骤名", "pages": [1, 2], "role": "OWN", "does": "这一步做了什么"}]}'
+    '[{"name": "步骤名", "pages": [1, 2], "role": "methodizing", "does": "这一步做了什么"}]}'
 )
 BATCH_HEADINGS = ('整体概览', '横向比较', '分歧', '互补')
 # Cross-paper relation labels, from the cross-document structure literature
@@ -449,9 +448,7 @@ def _validated_steps(raw, allowed_pages) -> list[dict]:
             # A step that cannot be located in the evidence is not a step
             # of this paper's argument as we can see it.
             continue
-        role = str(item.get('role') or '').strip().upper()
-        if role not in AZ_ROLES:
-            role = ''
+        role = normalise_role(item.get('role'))
         steps.append({'order': len(steps) + 1, 'name': name, 'pages': sorted(set(pages)),
                       'role': role, 'does': does})
     if len(steps) < STRUCTURE_MIN_STEPS:
@@ -1187,11 +1184,14 @@ class Analyzer:
                                             warnings)
         if structure:
             headings = tuple(step['name'] for step in structure) + (CHECK_SECTION,)
+            # The role name is given to the model in this paper's own
+            # vocabulary, not as the raw key: the key is an identifier for
+            # the code, and the Chinese name is what carries the meaning.
             outline = '\n'.join(
-                '%d. %s（第 %s 页，修辞角色 %s）：%s'
+                '%d. %s（第 %s 页，论证功能 %s）：%s'
                 % (step['order'], step['name'],
                    '、'.join(str(page) for page in step['pages']),
-                   step['role'] or '未定', step['does'])
+                   describe_role(step['role']) or '未定', step['does'])
                 for step in structure)
             task = ('这篇论文自己的论证结构已经还原如下：\n' + outline
                     + '\n\n按这个结构返回 {"sections":[{"heading":"...","claims":[...]}]}。'

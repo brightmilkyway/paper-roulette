@@ -13,7 +13,9 @@ import httpx
 import pytest
 
 from paper_roulette import analysis
-from paper_roulette.analysis import (AZ_ROLES, CHECK_SECTION, PAPER_HEADINGS,
+from paper_roulette.analysis import (CHECK_SECTION, PAPER_HEADINGS,
+                                     STEP_ROLE_FAMILIES, STEP_ROLES,
+                                     STEP_ROLE_SPECS,
                                      STRUCTURE_MAX_STEPS, STRUCTURE_MIN_STEPS,
                                      Analyzer, _match_heading, _validated_steps,
                                      caption_evidence_for, condense_notes,
@@ -114,8 +116,14 @@ def test_order_is_assigned_rather_than_taken_from_the_model():
 # --- the role vocabulary ------------------------------------------------------
 
 def test_a_known_role_is_kept():
-    kept = _validated_steps([dict(step('a'), role='CONTRAST'), step('b'), step('c')], {1})
-    assert kept[0]['role'] == 'CONTRAST'
+    kept = _validated_steps([dict(step('a'), role='contesting'), step('b'), step('c')], {1})
+    assert kept[0]['role'] == 'contesting'
+
+
+def test_a_role_in_another_case_is_still_recognised():
+    """The model returns free text; case is not a reason to drop a role."""
+    kept = _validated_steps([dict(step('a'), role=' Methodizing '), step('b'), step('c')], {1})
+    assert kept[0]['role'] == 'methodizing'
 
 
 def test_an_invented_role_is_dropped_but_the_step_survives():
@@ -124,13 +132,36 @@ def test_an_invented_role_is_dropped_but_the_step_survives():
     assert kept[0]['name'] == 'a'
 
 
-def test_the_role_vocabulary_is_the_established_one():
-    assert set(AZ_ROLES) == {'BACKGROUND', 'OTHER', 'OWN', 'AIM',
-                             'CONTRAST', 'BASIS', 'TEXTUAL'}
+def test_a_label_from_the_old_borrowed_vocabulary_is_no_longer_accepted():
+    """The replaced label set must not survive by accident.
+
+    Argumentative Zoning's seven labels carry a NonCommercial licence, so an
+    answer that still uses them is an unknown role now, not a role.
+    """
+    for label in ('BACKGROUND', 'OTHER', 'OWN', 'AIM', 'CONTRAST', 'BASIS', 'TEXTUAL'):
+        kept = _validated_steps([dict(step('a'), role=label), step('b'), step('c')], {1})
+        assert kept[0]['role'] == '', '%s should not be a role any more' % label
 
 
-def test_every_role_carries_a_gloss():
-    assert all(AZ_ROLES.values())
+def test_every_role_belongs_to_exactly_one_family():
+    seen = [role for _, _, roles in STEP_ROLE_FAMILIES for role in roles]
+    assert len(seen) == len(set(seen)), 'a role is listed in two families'
+    assert set(seen) == set(STEP_ROLES)
+
+
+def test_every_role_carries_a_definition_and_a_criterion():
+    """A role with no criterion is not yet a role: it cannot be applied."""
+    for role, spec in STEP_ROLE_SPECS.items():
+        for field in ('name', 'definition', 'criterion', 'confused_with'):
+            assert spec.get(field), '%s is missing %s' % (role, field)
+
+
+def test_the_vocabulary_is_the_one_this_project_designed():
+    assert set(STEP_ROLES) == {"situating", "questioning", "conceptualizing",
+                               "theorizing", "methodizing", "evidencing",
+                               "interpreting", "contesting", "concluding",
+                               "qualifying"}
+    assert all(STEP_ROLES.values())
 
 
 # --- heading matching ---------------------------------------------------------

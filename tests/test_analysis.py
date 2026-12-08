@@ -39,7 +39,8 @@ def report(headings=PAPER_HEADINGS, claims=None):
 #: final answer uses. They have to agree: the final call is asked for these
 #: headings by name, and a mismatch would silently fall back to the
 #: "not enough material" claim in every section.
-MOCK_STEPS = (('提出研究问题', 'AIM'), ('报告发现', 'OWN'), ('与既有工作对照', 'CONTRAST'))
+MOCK_STEPS = (('提出研究问题', 'questioning'), ('报告发现', 'evidencing'),
+              ('与既有工作对照', 'contesting'))
 
 
 def structure(steps=None):
@@ -129,7 +130,7 @@ def test_environment_overrides_and_requests(settings):
     # The headings now come from the paper's own reconstructed structure.
     assert [s['heading'] for s in result['sections']] == [
         '提出研究问题', '报告发现', '与既有工作对照', CHECK_SECTION]
-    assert [step['role'] for step in result['structure']] == ['AIM', 'OWN', 'CONTRAST']
+    assert [step['role'] for step in result['structure']] == ['questioning', 'evidencing', 'contesting']
     assert all(s['claims'][0]['kind'] == 'source' for s in result['sections'])
     ref = result['sections'][0]['claims'][0]['evidence'][0]
     assert ref['page'] == 1 and ref['verified'] is True
