@@ -793,8 +793,11 @@ class DemoAnalyzer:
         texts = []
         for item in material:
             if isinstance(item, dict):
-                body = str(item.get("text") or item.get("excerpt") or "")
+                body = str(item.get("text") or item.get("excerpt") or item.get("title") or "")
             else:
+                # The explore prompt carries the two sides as lists of
+                # titles, not as records — so a plain string is a title
+                # and it is what the demo has to work with.
                 body = str(item)
             if body.strip():
                 texts.append(body)
@@ -821,7 +824,10 @@ class DemoAnalyzer:
                     return part
             return ""
 
-        if "检验" in str(task) or "推翻" in str(task):
+        # Which question this is, told by the data rather than by the
+        # wording: the challenge prompt carries the material it is
+        # challenging against, the explore prompt carries the two sides.
+        if isinstance(data, dict) and data.get("material"):
             found = quote()
             findings = [{
                 "kind": "boundary",
@@ -836,18 +842,23 @@ class DemoAnalyzer:
                     "summary": "演示模式：这是一次模拟的检验，没有真实结论。"}
         suggestions = []
         for index, item in enumerate(material[:3]):
-            if not isinstance(item, dict):
-                continue
+            if isinstance(item, dict):
+                title = str(item.get("title") or item.get("text") or "一篇文献")[:40]
+                key = str(item.get("key") or "")
+            else:
+                # A title, not a record.
+                title = str(item)[:40]
+                key = ""
             suggestions.append({
                 "kind": ["structural_similarity", "mechanism_transfer",
                          "method_transfer"][index % 3],
-                "title": "演示：%s 与另一侧的可能联系" % str(item.get("title") or "一篇文献")[:40],
+                "title": "演示：%s 与另一侧的可能联系" % title,
                 "detail": "这是演示模式生成的联系，不对应任何真实文献。",
                 "evidence_status": "analogy",
                 "transformation": "concept_substituted",
                 "verdict": "functional_analogy",
                 "quotes": [],
-                "source_refs": [str(item.get("key") or "")],
+                "source_refs": [key] if key else [],
                 "target_refs": [],
             })
         return {"suggestions": suggestions,

@@ -251,6 +251,30 @@ def corpus_summary(members: list) -> dict:
     return summarize(as_members)
 
 
+def _with_slot(app, job):
+    """Wrap a job so that it gives its slot back when it ends.
+
+    The semaphore that limits how many jobs run at once is taken when a
+    job is submitted. Only one kind of job gave it back, so every other
+    kind used one of the four slots for ever — and after four the tool
+    could not start any job at all.
+
+    The wrapper is the right place: it sees every job, whatever it is, and
+    it releases whether the job succeeded or failed.
+    """
+    def run(*args, **kwargs):
+        try:
+            return job(*args, **kwargs)
+        finally:
+            try:
+                app.state.job_slots.release()
+            except ValueError:
+                # The semaphore was already at its limit, which means the
+                # slot was not taken for this job.
+                pass
+    return run
+
+
 def create_app(gateway=None, analyzer=None, store=None):
     demo_mode = str(settings.value_of('app.demo') or '').strip().lower() in ('1', 'true', 'yes', 'on')
     if demo_mode and (gateway is None or analyzer is None):
@@ -690,6 +714,13 @@ def create_app(gateway=None, analyzer=None, store=None):
         stored['corpus_id'] = stored.pop('id', corpus.corpus_id)
         stored['warnings'] = getattr(corpus, 'warnings', [])
         stored['member_count'] = len(corpus.members)
+        # The members are not returned: the interface asks for the
+        # collection's id and the feature that will use it reads the
+        # members it needs. Sending all of them made this response 699 KB
+        # for a collection of 798 papers, to deliver 798 keys.
+        stored['members'] = [{'work_id': member.get('work_id'),
+                              'zotero_key': member.get('zotero_key')}
+                             for member in (corpus.members or [])]
         return stored
 
     @app.post('/api/corpora/preview')
@@ -1251,7 +1282,8 @@ def create_app(gateway=None, analyzer=None, store=None):
             raise HTTPException(429, '已有 4 个任务在运行或排队，请等其中一个完成。')
         try:
             job_id = s.create_job('bridge')
-            app.state.pool.submit(run_bridge_explore, job_id, session_id, source, target,
+            app.state.pool.submit(_with_slot(app, run_bridge_explore),
+                                  job_id, session_id, source, target,
                                   int(body.get('count') or 5))
         except Exception:
             app.state.job_slots.release()
@@ -1280,7 +1312,8 @@ def create_app(gateway=None, analyzer=None, store=None):
             raise HTTPException(429, '已有 4 个任务在运行或排队，请等其中一个完成。')
         try:
             job_id = s.create_job('bridge')
-            app.state.pool.submit(run_bridge_challenge, job_id, suggestion_id,
+            app.state.pool.submit(_with_slot(app, run_bridge_challenge),
+                                  job_id, suggestion_id,
                                   str(suggestion.get('title') or ''),
                                   str(suggestion.get('detail') or ''),
                                   keys, int(body.get('count') or 4))

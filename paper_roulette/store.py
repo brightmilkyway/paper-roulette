@@ -626,6 +626,17 @@ class Store:
                 stored = db.execute('SELECT * FROM bridge_suggestions WHERE id=?',
                                     (suggestion_id,)).fetchone()
                 current = dict(stored)
+                # The stored row holds the list fields as JSON strings.
+                # They are turned back into lists before the row is written
+                # again, or `json.dumps` encodes the string a second time
+                # and the field comes back as text rather than a list —
+                # which left a suggestion with no references at all.
+                for field in ('source_refs', 'target_refs'):
+                    try:
+                        value = json.loads(current.get(field) or '[]')
+                    except ValueError:
+                        value = []
+                    current[field] = value if isinstance(value, list) else []
                 for field, value in data.items():
                     if field in ('id', 'only'):
                         continue

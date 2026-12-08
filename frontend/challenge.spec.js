@@ -70,15 +70,20 @@ test.describe('跨界假设的检验', () => {
       headers: { 'X-Paper-Token': token },
       data: { count: 2 },
     });
-    expect(started.status()).toBe(200);
+    expect(started.status(), await started.text()).toBe(200);
     const jobId = (await started.json()).job_id;
-    for (let i = 0; i < 100; i += 1) {
-      const job = await (await request.get(`/api/jobs/${jobId}`)).json();
+    // The challenge reads the full text of the papers it
+    // challenges against, so it takes longer than the twenty
+    // seconds the other waiters allow.
+    let job = null;
+    for (let i = 0; i < 300; i += 1) {
+      job = await (await request.get(`/api/jobs/${jobId}`)).json();
       if (['completed', 'failed', 'partial'].includes(job.status)) break;
       await new Promise(resolve => setTimeout(resolve, 200));
     }
+    expect(job.status, '检验任务应当完成').toBe('completed');
 
-    await app.ready('#bridges');
+    await app.ready('#bridges?session=' + created.id);
     const card = app.page.locator('.suggestion-card').first();
     await expect(card).toBeVisible();
     // The outcome is a verdict, not a number.
