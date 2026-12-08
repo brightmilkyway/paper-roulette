@@ -936,11 +936,25 @@ async function renderBridgeWorkspace(){
     const nodes=session.nodes||[];
     const edges=session.edges||[];
     const host2=$('#bridge-graph');
+    if(!window.BridgeGraph){host2.innerHTML='<p class="helper">图谱模块没有加载。</p>';return;}
     if(!nodes.length&&!edges.length){
       host2.innerHTML='<p class="helper">图的节点是论文、概念、方法与假设；边是它们之间的关系。</p>';
     }else{
-      host2.innerHTML=`<div class="graph-nodes">${nodes.map(node=>`<span class="graph-node" data-node="${esc(node.id)}" title="${esc(node.label||node.type)}">${esc(node.label||node.id)}<small>${esc((BRIDGE_NODE_TYPES.find(t=>t[0]===node.type)||[,''])[1])}</small></span>`).join('')}</div>
-        <div class="graph-edges">${edges.map(edge=>`<span class="graph-edge">${esc(edge.from)} —${esc((BRIDGE_EDGE_TYPES.find(t=>t[0]===edge.type)||[,edge.type])[1])}→ ${esc(edge.to)}</span>`).join('')}</div>`;
+      // The drawing places the nodes the reader has not arranged, and
+      // leaves the ones they have. A node can be dragged, and where it
+      // lands is kept with the session.
+      BridgeGraph.draw(host2,nodes,edges,{
+        width:640,height:420,
+        onSelect:(id)=>{
+          const node=(session.nodes||[]).find(n=>n.id===id);
+          if(!node)return;
+          notice('节点：'+(node.label||id)+'。可以从这里继续探索。');
+        },
+        onMove:async(id,position)=>{
+          const next=(session.nodes||[]).map(n=>n.id===id?Object.assign({},n,{x:position.x,y:position.y}):n);
+          await api('/bridge-sessions/'+state.bridgeSessionId,{nodes:next},'PATCH');
+        },
+      });
     }
     // Each node is paired with the edge that leaves it, if there is one.
     // A node that has just been added has none, which is the normal state

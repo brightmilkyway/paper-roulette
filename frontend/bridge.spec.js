@@ -63,10 +63,11 @@ test.describe('跨界假设的工作台', () => {
     const answers = ['叙事视角', 'concept'];
     app.page.on('dialog', async dialog => { await dialog.accept(answers.shift() ?? ''); });
     await app.page.locator('#bridge-add-node').click();
-    // A node appears twice — in the picture and in the list below it,
+    // A node appears twice — in the drawing and in the list below it,
     // where its relations are edited. The list is what this is about.
     await expect(app.page.locator('#bridge-node-list .graph-node')).toHaveCount(1);
-    await expect(app.page.locator('.graph-nodes .graph-node')).toHaveCount(1);
+    // And it is drawn: the graph is SVG now, so a node is a group.
+    await expect(app.page.locator('#bridge-graph .graph-node-group')).toHaveCount(1);
     // The node can be given a relation to another node.
     await expect(app.page.locator('[data-edge-type]')).toHaveCount(1);
     await expect(app.page.locator('[data-edge-to]')).toHaveCount(1);

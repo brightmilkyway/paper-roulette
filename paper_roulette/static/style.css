@@ -192,3 +192,17 @@
 .finding-boundary{font-size:10.5px;color:#7a6329}
 .finding-quotes{margin:5px 0 0}
 .finding-quotes blockquote{margin:3px 0;padding:4px 9px;border-left:2px solid #cfd8bd;background:#f2f5ea;font-size:10.5px;color:#5c6749;font-style:normal}
+
+/* --- the exploration graph (ADR-011) ------------------------------------- */
+.bridge-graph{background:#fcfcfa;border:1px dashed #dfe4d6;border-radius:7px;padding:6px;margin-bottom:12px;min-height:200px}
+.bridge-graph-svg{width:100%;height:auto;max-height:440px;display:block;touch-action:none}
+.graph-node-group{cursor:grab}
+.graph-node-group:active{cursor:grabbing}
+.graph-node-dot{stroke:#fcfcfa;stroke-width:2px;transition:stroke-width .12s}
+.graph-node-group:hover .graph-node-dot{stroke:#5c6749;stroke-width:3px}
+.graph-node-group:focus-visible{outline:none}
+.graph-node-group:focus-visible .graph-node-dot{stroke:#2f4a1e;stroke-width:3.5px}
+.graph-node-text{font-size:10.5px;fill:#3d4a33;font-family:inherit}
+.graph-node-type{font-size:8.5px;fill:#8a917a}
+.graph-edge-line{stroke:#c3ccb4;stroke-width:1.2px}
+.graph-edge-text{font-size:8.5px;fill:#8a917a}
