@@ -868,6 +868,11 @@ async function renderBridgeWorkspace(){
     <section class="bridge-desk">
       <h3>探索桌面</h3>
       <div class="bridge-graph" id="bridge-graph"><p class="helper">图的节点是论文、概念、方法与假设；边是它们之间的关系。</p></div>
+      <div class="bridge-branches">
+        <h4>分支</h4>
+        <div id="bridge-branches"></div>
+        <button id="bridge-new-branch" class="link-button" disabled>在图上点一个节点，再开分支</button>
+      </div>
       <div class="bridge-nodes">
         <h4>节点</h4>
         <div id="bridge-node-list"></div>
@@ -932,6 +937,42 @@ async function renderBridgeWorkspace(){
   });
 
   // --- the graph -----------------------------------------------------------
+  // A branch is a line of exploration: a node it came from, what it
+  // is pursuing, and the nodes that belong to it. The nodes and the
+  // edges are shared with the graph — a branch is a label on part of
+  // them. This is the part of an exploration that a list of nodes
+  // throws away: "and then I went a different way".
+  const renderBranches=()=>{
+    const host=$('#bridge-branches');
+    if(!host)return;
+    const branches=session.branches||[];
+    const nodes=session.nodes||[];
+    if(!branches.length){
+      host.innerHTML='<p class="helper">还没有分支。分支是探索的另一条线：从某个节点分出去的方向。选一个节点，再「从这里开一条分支」。</p>';
+      return;
+    }
+    host.innerHTML=branches.map((branch,index)=>{
+      const members=(branch.nodes||[]).map(id=>{
+        const node=nodes.find(n=>n.id===id);
+        return node?node.label||node.id:id;
+      });
+      const from=nodes.find(n=>n.id===branch.from);
+      return `<div class="branch">
+        <div class="branch-head"><strong>${esc(branch.title||'未命名分支')}</strong>
+          <button class="link-button" data-del-branch="${index}">删掉</button></div>
+        ${from?`<p class="branch-from">从「${esc(from.label||from.id)}」分出</p>`:''}
+        ${branch.note?`<p class="branch-note">${esc(branch.note)}</p>`:''}
+        ${members.length?`<div class="branch-members">${members.map(m=>`<span class="branch-member">${esc(m)}</span>`).join('')}</div>`:''}
+      </div>`;
+    }).join('');
+    host.querySelectorAll('[data-del-branch]').forEach(button=>button.onclick=action(async()=>{
+      const index=Number(button.dataset.delBranch);
+      const next=(session.branches||[]).filter((_,i)=>i!==index);
+      await api('/bridge-sessions/'+state.bridgeSessionId,{branches:next},'PATCH');
+      await renderBridgeWorkspace();
+    }));
+  };
+  
   const renderGraph=()=>{
     const nodes=session.nodes||[];
     const edges=session.edges||[];
@@ -948,7 +989,15 @@ async function renderBridgeWorkspace(){
         onSelect:(id)=>{
           const node=(session.nodes||[]).find(n=>n.id===id);
           if(!node)return;
-          notice('节点：'+(node.label||id)+'。可以从这里继续探索。');
+          // A node can be the start of a branch — that is what ADR-011
+          // means by "the reader can keep exploring from any node".
+          state.selectedNode=id;
+          const branchButton=document.getElementById('bridge-new-branch');
+          if(branchButton){
+            branchButton.disabled=false;
+            branchButton.textContent='从这里开一条分支';
+          }
+          notice('节点：'+(node.label||id)+'。可以把它放进一条分支，或从这里开一条。');
         },
         onMove:async(id,position)=>{
           const next=(session.nodes||[]).map(n=>n.id===id?Object.assign({},n,{x:position.x,y:position.y}):n);
@@ -970,6 +1019,7 @@ async function renderBridgeWorkspace(){
     $('#bridge-edge-list').innerHTML=edges.map(edge=>`<div class="graph-row">${esc(edge.from)} → ${esc(edge.to)}（${esc((BRIDGE_EDGE_TYPES.find(t=>t[0]===edge.type)||[,edge.type])[1])}）</div>`).join('');
   };
   renderGraph();
+  renderBranches();
 
   $('#bridge-node-list').querySelectorAll('[data-save-edge]').forEach(button=>button.onclick=action(async()=>{
     const from=button.dataset.saveEdge;
@@ -989,6 +1039,19 @@ async function renderBridgeWorkspace(){
     await renderBridgeWorkspace();
   }));
 
+  $('#bridge-new-branch').onclick=action(async()=>{
+    const from=state.selectedNode||'';
+    if(!from){notice('先在图上点一个节点，从那里分出分支。');return;}
+    const title=prompt('这条分支 pursue 什么？','');
+    if(!title)return;
+    const branches=[...(session.branches||[])];
+    branches.push({id:'b'+(branches.length+1)+'-'+Date.now().toString(36),
+      from,title:title.trim(),note:'',nodes:[]});
+    await api('/bridge-sessions/'+state.bridgeSessionId,{branches},'PATCH');
+    notice('已开一条分支。');
+    await renderBridgeWorkspace();
+  });
+  
   $('#bridge-add-node').onclick=action(async()=>{
     const label=prompt('节点的名字');
     if(!label)return;

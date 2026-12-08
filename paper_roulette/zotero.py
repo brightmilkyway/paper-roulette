@@ -132,13 +132,34 @@ def _unreadable_pdf(exc):
     return bool(_UNREADABLE_PDF.search(message))
 
 
+def _configured_library() -> dict:
+    """Which library the tool reads.
+
+    The personal library unless the settings say otherwise. A group
+    library is named by its type and its number, and the numbers are what
+    Zotero itself uses.
+    """
+    kind = str(settings.value_of('zotero.library_type') or 'user').strip().lower()
+    if kind not in ('user', 'group'):
+        kind = 'user'
+    raw = str(settings.value_of('zotero.library_id') or '0').strip()
+    try:
+        number = int(raw)
+    except (TypeError, ValueError):
+        number = 0
+    return {"type": kind, "id": number}
+
+
 class ZoteroGateway:
     def __init__(self, cli=None, tool_python=None, *, library=None, timeout=120):
         self.cli = str(cli or settings.value_of('zotero.cli')
                         or Path.home() / ".local/bin/zotero-cli.exe")
         self.tool_python = str(tool_python or settings.value_of('zotero.tool_python')
                                or Path.home() / "AppData/Roaming/uv/tools/zotero-mcp-server/Scripts/python.exe")
-        self.library = library or {"type": "user", "id": 0}
+        # Which library: the personal one by default, or the one the
+        # settings name. A group library is a different set of papers, so
+        # the choice belongs to the reader.
+        self.library = library or _configured_library()
         if self.library.get("type") not in ("user", "group") or not isinstance(self.library.get("id"), int) or self.library["id"] < 0:
             raise IntegrationError("无效的文库身份。")
         self.timeout = timeout

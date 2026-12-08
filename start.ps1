@@ -1,7 +1,16 @@
-param([int]$Port = 3291, [switch]$NoBrowser)
+param([int]$Port = 0, [switch]$NoBrowser)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 $pythonCommand = Get-Command python -ErrorAction Stop
+
+# The port is a setting like the others, so the reader does not have to
+# edit this script to change it. The parameter still wins, so
+# `start.ps1 -Port 3292` keeps working.
+if ($Port -eq 0) {
+  $Port = & $pythonCommand.Source -c "import sys; sys.path.insert(0, r'$PSScriptRoot'); from paper_roulette import settings; print(settings.value_of('app.port') or 3291)" 2>$null
+  if (-not $Port) { $Port = 3291 }
+  $Port = [int]$Port
+}
 $env:PYTHONIOENCODING = 'utf-8'
 $env:PYTHONUTF8 = '1'
 if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'runtime-data'))) { New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot 'runtime-data') | Out-Null }

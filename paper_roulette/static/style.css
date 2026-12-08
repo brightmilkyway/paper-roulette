@@ -206,3 +206,14 @@
 .graph-node-type{font-size:8.5px;fill:#8a917a}
 .graph-edge-line{stroke:#c3ccb4;stroke-width:1.2px}
 .graph-edge-text{font-size:8.5px;fill:#8a917a}
+
+/* --- the branches of an exploration -------------------------------------- */
+.bridge-branches{margin-top:12px}
+.bridge-branches h4{font-size:11px;letter-spacing:.08em;color:#6b7359;margin:0 0 6px}
+.branch{border:1px solid #e2e6da;border-left:3px solid #b8c9a4;border-radius:0 7px 7px 0;padding:8px 10px;margin-bottom:7px;background:#fafbf7}
+.branch-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+.branch-head strong{font-size:12px}
+.branch-from{font-size:10.5px;color:#7a816e;margin:3px 0 0}
+.branch-note{font-size:11px;color:#4d5545;margin:3px 0 0;white-space:pre-wrap}
+.branch-members{display:flex;flex-wrap:wrap;gap:5px;margin-top:5px}
+.branch-member{font-size:10px;color:#5c6749;background:#eef2e6;border-radius:3px;padding:1px 6px}
