@@ -1188,6 +1188,8 @@ def create_app(gateway=None, analyzer=None, store=None):
             raise HTTPException(404, '探索会话不存在。')
         row['suggestions'] = s.suggestions(session_id)
         row['summary'] = bridge_explore.summarize(row['suggestions'])
+        for suggestion in row['suggestions']:
+            suggestion['findings'] = s.findings(suggestion['id'])
         return row
 
     @app.post('/api/bridge-sessions')
@@ -1255,6 +1257,86 @@ def create_app(gateway=None, analyzer=None, store=None):
             app.state.job_slots.release()
             raise
         return {'job_id': job_id}
+
+    @app.post('/api/bridge-suggestions/{suggestion_id}/challenge')
+    def challenge_bridge_suggestion(suggestion_id: str, body: dict = Body(default={})):
+        """Ask the model to try to break this transfer.
+
+        The material is the papers the suggestion came from, read in full
+        where there is a PDF. The findings are kept even when they refute
+        the suggestion — a negated hypothesis is worth more than a
+        comfortable one.
+        """
+        suggestion = s.suggestion(suggestion_id)
+        if suggestion is None:
+            raise HTTPException(404, '这条建议不存在。')
+        if not a.status().get('ready'):
+            raise HTTPException(503, '当前 AI 配置不可用，请查看连接状态。')
+        keys = list(suggestion.get('source_refs') or []) + list(suggestion.get('target_refs') or [])
+        keys = [str(k) for k in keys if str(k)]
+        if not keys:
+            raise HTTPException(422, '这条建议没有关联文献，先指定它来自哪些论文。')
+        if not app.state.job_slots.acquire(blocking=False):
+            raise HTTPException(429, '已有 4 个任务在运行或排队，请等其中一个完成。')
+        try:
+            job_id = s.create_job('bridge')
+            app.state.pool.submit(run_bridge_challenge, job_id, suggestion_id,
+                                  str(suggestion.get('title') or ''),
+                                  str(suggestion.get('detail') or ''),
+                                  keys, int(body.get('count') or 4))
+        except Exception:
+            app.state.job_slots.release()
+            raise
+        return {'job_id': job_id}
+
+    @app.post('/api/bridge-suggestions')
+    def create_bridge_suggestion(body: dict = Body(default={})):
+        """Add a suggestion by hand.
+
+        The reader sometimes sees a contact before the model does — in a
+        paper's introduction, or in their own reading. It goes through the
+        same checks the model's suggestions go through, including the
+        evidence rule.
+        """
+        from . import bridge_explore
+        session_id = str(body.get('session_id') or '')
+        if not session_id or s.session(session_id) is None:
+            raise HTTPException(404, '探索会话不存在。')
+        kind = str(body.get('kind') or '')
+        if kind not in bridge_explore.SUGGESTION_KINDS:
+            raise HTTPException(422, '未知的联系类型。')
+        title = str(body.get('title') or '').strip()
+        if not title:
+            raise HTTPException(422, '联系需要一句话的标题。')
+        status = str(body.get('evidence_status') or 'speculative')
+        if status not in bridge_explore.EVIDENCE_STATUSES:
+            status = 'speculative'
+        verdict = str(body.get('verdict') or 'insufficient_evidence')
+        if verdict not in bridge_explore.VERDICTS:
+            verdict = 'insufficient_evidence'
+        transformation = str(body.get('transformation') or 'needs_redefinition')
+        if transformation not in bridge_explore.TRANSFORMATIONS:
+            transformation = 'needs_redefinition'
+        quotes = [str(q).strip() for q in (body.get('quotes') or []) if str(q).strip()][:12]
+        status, note = bridge_explore._check_evidence(status, quotes, '', '')
+        return s.save_suggestion({
+            'session_id': session_id,
+            'kind': kind,
+            'title': title,
+            'detail': str(body.get('detail') or ''),
+            'evidence_status': status,
+            'transformation': transformation,
+            'verdict': verdict,
+            'source_refs': [str(x) for x in (body.get('source_refs') or [])][:40],
+            'target_refs': [str(x) for x in (body.get('target_refs') or [])][:40],
+            'notes': str(body.get('notes') or ''),
+            'status_source': 'reader',
+            'status_note': note,
+        })
+
+    @app.get('/api/bridge-findings')
+    def bridge_findings(suggestion_id: str = ''):
+        return {'findings': s.findings(suggestion_id or None)}
 
     @app.get('/api/bridge-suggestions/{suggestion_id}')
     def bridge_suggestion(suggestion_id: str):
@@ -1524,9 +1606,93 @@ def create_app(gateway=None, analyzer=None, store=None):
                     'notes': item['notes'],
                 })
                 stored.append(row)
-            s.job_update(job_id, status='done', progress='找到 %d 条可能的联系' % len(stored),
+            s.job_update(job_id, status='completed', progress='找到 %d 条可能的联系' % len(stored),
                          result={'suggestions': len(stored)})
             return {'suggestions': stored}
+        except Exception as exc:
+            s.job_update(job_id, status='error', error=str(exc)[:400])
+            raise
+
+    def challenge_material(keys):
+        """The papers to challenge against, read in full where possible.
+
+        The reader falls back to the abstract when there is no readable
+        PDF, and the coverage is returned with it: a challenge on an
+        abstract is a challenge on less than the argument, and the reader
+        is told which they are getting.
+        """
+        material = []
+        for key in keys:
+            entry = {'key': key, 'title': '', 'text': '', 'pages': '', 'coverage': ''}
+            try:
+                paper = g.paper(key)
+                entry['title'] = str(paper.get('title') or '')
+            except Exception:
+                paper = {}
+            try:
+                evidence = g.evidence(key, max_pages=40, max_chars=90000)
+                entry['coverage'] = str(evidence.get('coverage') or '')
+                pages = evidence.get('pages') or []
+                if pages:
+                    entry['text'] = '\n'.join(
+                        '[第 %s 页]\n%s' % (page.get('label') or page.get('page'),
+                                             str(page.get('text') or ''))
+                        for page in pages)
+                    entry['pages'] = '、'.join(
+                        str(page.get('page')) for page in pages[:12]
+                    ) + ('…' if len(pages) > 12 else '')
+                else:
+                    entry['text'] = str(evidence.get('abstract') or paper.get('abstract') or '')
+            except Exception:
+                entry['text'] = str(paper.get('abstract') or '')
+                entry['coverage'] = 'abstract' if entry['text'] else 'metadata'
+            material.append(entry)
+        return material
+
+    def run_bridge_challenge(job_id, suggestion_id, title, detail, keys, count):
+        """Ask the model to try to break the transfer.
+
+        The findings are checked before they are stored: a counterexample
+        that cannot show the passage it claims is not recorded as one. And
+        the findings are kept even when they refute the suggestion — a
+        negated hypothesis is worth more than a comfortable one.
+        """
+        from . import bridge_challenge
+        try:
+            s.job_update(job_id, status='running', progress='正在读材料')
+            material = challenge_material(keys)
+            hypothesis = '%s。%s' % (title, detail) if detail else title
+            prompt = bridge_challenge.build_prompt(hypothesis, material, count)
+            payload = a.call_json(prompt['task'], prompt['data'],
+                                  stage='bridge_challenge', max_tokens=6000)
+            material_text = '\n'.join(str(item.get('text') or '') for item in material)
+            result = bridge_challenge.normalize(payload, material_text)
+            s.job_update(job_id, status='running', progress='正在记录检验结果')
+            for finding in result['findings']:
+                s.save_finding({
+                    'suggestion_id': suggestion_id,
+                    'session_id': s.suggestion(suggestion_id).get('session_id', ''),
+                    'kind': finding['kind'],
+                    'title': finding['title'],
+                    'detail': finding['detail'],
+                    'quotes': finding['quotes'],
+                    'established': finding['established'],
+                    'boundary': finding['boundary'],
+                    'source_refs': finding['source_refs'],
+                })
+            # Only the three fields the challenge settled. The rest of the
+            # suggestion is not the challenge's to rewrite.
+            s.save_suggestion({
+                'id': suggestion_id,
+                'challenge_outcome': result['outcome'],
+                'challenge_summary': result['summary'],
+                'challenged': True,
+            }, only=('challenge_outcome', 'challenge_summary', 'challenged'))
+            s.job_update(job_id, status='completed',
+                         progress='检验完成：%s' % result['outcome'],
+                         result={'outcome': result['outcome'],
+                                  'findings': len(result['findings'])})
+            return result
         except Exception as exc:
             s.job_update(job_id, status='error', error=str(exc)[:400])
             raise

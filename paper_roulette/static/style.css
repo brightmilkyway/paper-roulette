@@ -169,3 +169,26 @@
 .suggestion-actions{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:8px}
 .suggestion-actions .field{margin:0}
 .workspace-empty{text-align:left;padding:8px 0}
+
+/* --- the Challenge stage (ADR-011) -------------------------------------- */
+.challenge{margin:10px 0 4px;padding:10px 12px;border:1px solid #e4e7da;border-radius:8px;background:#fafbf7}
+.challenge.done{background:#f7f8f2}
+.challenge-head{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.challenge-label{font-size:10px;letter-spacing:.1em;color:#8a917a}
+.challenge-outcome{font-size:11px;padding:2px 9px;border-radius:10px;white-space:nowrap}
+.challenge-outcome.refuted{background:#f6e2dc;color:#8a4433}
+.challenge-outcome.narrowed{background:#f3edd8;color:#7a6329}
+.challenge-outcome.holds{background:#dfead2;color:#33512a}
+.challenge-outcome.untested{background:#eef0e8;color:#7a816e}
+.challenge-summary{font-size:11.5px;color:#4d5545;margin:7px 0 0;white-space:pre-wrap}
+.finding-list{margin-top:9px;display:flex;flex-direction:column;gap:7px}
+.finding{border-left:2px solid #d8dccb;padding:5px 0 5px 9px}
+.finding.established{border-left-color:#a8bd8e}
+.finding-head{display:flex;align-items:center;gap:7px;margin-bottom:2px}
+.finding-kind{font-size:10px;color:#5c6749;background:#eef2e6;border-radius:3px;padding:1px 6px}
+.finding-unproven{font-size:9.5px;color:#9a7b3f;border:1px dashed #cdb98c;border-radius:3px;padding:0 5px}
+.finding strong{display:block;font-size:11.5px;margin:2px 0}
+.finding p{font-size:11px;color:#5a6152;margin:2px 0;white-space:pre-wrap}
+.finding-boundary{font-size:10.5px;color:#7a6329}
+.finding-quotes{margin:5px 0 0}
+.finding-quotes blockquote{margin:3px 0;padding:4px 9px;border-left:2px solid #cfd8bd;background:#f2f5ea;font-size:10.5px;color:#5c6749;font-style:normal}

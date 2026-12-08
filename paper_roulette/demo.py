@@ -775,6 +775,84 @@ class DemoAnalyzer:
     def status(self) -> dict:
         return {"ready": True, "provider": _PROVIDER, "model": _MODEL, "base_url": ""}
 
+    # -- 通用 JSON 问答（Bridge Lab 的两问）--------------------------------
+    def call_json(self, task, data, *, stage="generic", max_tokens=4000,
+                  reasoning="off") -> dict:
+        """Answer a general question with synthetic content.
+
+        The two questions the Bridge Lab asks are answered here: what
+        might connect this material, and what would break the connection.
+        The quotes are taken from the material that was given, so the
+        evidence rule applies to the demo as it does to the real thing.
+        """
+        material = data.get("material") if isinstance(data, dict) else None
+        if not isinstance(material, list) or not material:
+            material = data.get("source") if isinstance(data, dict) else None
+        if not isinstance(material, list):
+            material = []
+        texts = []
+        for item in material:
+            if isinstance(item, dict):
+                body = str(item.get("text") or item.get("excerpt") or "")
+            else:
+                body = str(item)
+            if body.strip():
+                texts.append(body)
+        # The whole material, not the truncated version: a quotation that
+        # was cut in the middle of a sentence is not in the text as it
+        # stands, and the evidence rule would rightly refuse it.
+        blob = "\n".join(texts)
+        quote_source = blob
+
+        def quote():
+            """A sentence from the material, so the demo's quotes check out.
+
+            The page markers are not part of the text, so they are stripped
+            first — a quotation that is a label is not a quotation.
+            """
+            cleaned = quote_source
+            for marker in ("[第 PDF 物理页 ", " 页]", "[第 ", " 页]"):
+                cleaned = cleaned.replace(marker, " ")
+            for part in cleaned.replace("\n", "。").split("。"):
+                part = part.strip()
+                if len(part) >= 12 and not part.startswith("["):
+                    # As it is: adding a full stop that is not in the
+                    # text would make the quotation unquotable.
+                    return part
+            return ""
+
+        if "检验" in str(task) or "推翻" in str(task):
+            found = quote()
+            findings = [{
+                "kind": "boundary",
+                "title": "演示：一条适用边界",
+                "detail": "这是演示模式生成的边界，不是真实的文献判断。",
+                "quotes": [found] if found else [],
+                "boundary": "演示数据",
+                "source_refs": [str(item.get("key") or "") for item in material
+                                if isinstance(item, dict)][:4],
+            }]
+            return {"findings": findings, "outcome": "narrowed",
+                    "summary": "演示模式：这是一次模拟的检验，没有真实结论。"}
+        suggestions = []
+        for index, item in enumerate(material[:3]):
+            if not isinstance(item, dict):
+                continue
+            suggestions.append({
+                "kind": ["structural_similarity", "mechanism_transfer",
+                         "method_transfer"][index % 3],
+                "title": "演示：%s 与另一侧的可能联系" % str(item.get("title") or "一篇文献")[:40],
+                "detail": "这是演示模式生成的联系，不对应任何真实文献。",
+                "evidence_status": "analogy",
+                "transformation": "concept_substituted",
+                "verdict": "functional_analogy",
+                "quotes": [],
+                "source_refs": [str(item.get("key") or "")],
+                "target_refs": [],
+            })
+        return {"suggestions": suggestions,
+                "note": "演示模式：这些联系是合成的，不对应任何真实文献。"}
+
     # -- 单篇分析 -----------------------------------------------------------
     def analyze(self, paper: dict, evidence: dict, question: str = "",
                 related: list | None = None) -> dict:

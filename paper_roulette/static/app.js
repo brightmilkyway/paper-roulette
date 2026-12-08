@@ -667,7 +667,13 @@ async function attachReport(reportId){
 function reportView(value,reportId='',nested=false){const exportLink=reportId?`<a class="secondary" href="/api/reports/${esc(reportId)}/markdown" download>下载 Markdown</a>`:'';const htmlLink=reportId?`<a class="secondary" href="/api/reports/${esc(reportId)}/html" target="_blank" rel="noopener">复制到 OneNote</a>`:'';const copyBtn=reportId?`<button class="link-button" data-copy-report="${esc(reportId)}">复制到剪贴板</button>`:'';const attachBtn=reportId?`<button class="secondary" data-attach-report="${esc(reportId)}">保存到 Zotero</button>`:'';const sections=(value.sections||[]).map(section=>`<section class="report-section"><h3>${esc(section.heading)}</h3>${(section.claims||[]).map(claim=>`<div class="claim"><span class="claim-kind ${esc(claim.kind)}">${esc(({source:'原文陈述',inference:'AI 推断',uncertain:'待核'})[claim.kind]||'待核')}</span>${esc(claim.text)}${(claim.evidence||[]).map(ev=>`<blockquote class="evidence">${esc(ev.quote)}${/^[A-Z0-9]{8}$/.test(ev.key||'')?`<a href="zotero://select/library/items/${esc(ev.key)}">${esc(ev.key)} · ${ev.page?'PDF 物理页 '+esc(ev.page):'摘要'} ↗</a>`:`<small>${esc(ev.key)} · ${ev.page?'PDF 物理页 '+esc(ev.page):'摘要'}</small>`}</blockquote>`).join('')}</div>`).join('')}</section>`).join('');return `<div class="report-view ${nested?'':'box'}"><div class="report-heading"><h2>${esc(value.title||'探索报告')}</h2><span class="heading-actions">${exportLink}${htmlLink}${attachBtn}${copyBtn}</span></div><p class="coverage">材料范围：${esc(coverageName(value.coverage))} · ${esc(value.model||state.ai.model||'')}</p>${(value.warnings||[]).map(w=>`<p class="report-warning">${esc(w)}</p>`).join('')}${sections}${ledgerView(value.ledger)}${(value.dimensions||[]).length?`<p class="coverage">本次比较维度（由模型就这批文献提出，非固定模板）：${value.dimensions.map(d=>`<span class="badge">${esc(d)}</span>`).join('')}</p>`:''}${(value.cards||[]).map(c=>`<details><summary>逐篇速览 · ${esc(c.title||c.source_keys?.[0]||'论文')}</summary>${reportView(c,'',true)}</details>`).join('')}${(value.failures||[]).map(f=>`<p class="report-warning">${esc(f.key)}：${esc(f.error)}</p>`).join('')}${matrixView(value)}</div>`}
 function matrixView(value){const m=value.matrix;if(!m||!m.dimensions||!m.cells||!m.cells.length)return '';const dims=m.dimensions.map(d=>d.name);const keys=[...new Set(m.cells.map(c=>c.key))];const head=`<tr><th>文献</th>${dims.map(d=>`<th>${esc(d)}</th>`).join('')}</tr>`;const rows=keys.map(k=>`<tr><th>${esc(k)}</th>${dims.map(d=>{const cell=m.cells.find(c=>c.key===k&&c.dimension===d);if(!cell)return '<td class="na">—</td>';if(cell.status==='no_evidence')return '<td class="na">该维无证据</td>';return `<td>${esc(cell.value||'')}</td>`}).join('')}</tr>`).join('');const defs=m.dimensions.map(d=>`<li><b>${esc(d.name)}</b>：${esc(d.definition||'')}${d.output_format?`（写法：${esc(d.output_format)}）`:''}</li>`).join('');return `<details class="matrix"><summary>比较矩阵（行=文献，列=维度；空格表示该篇在这一维上没有可用证据）</summary><p class="helper">读列不读行：同一列里才能看出差异。</p><table class="matrix-table">${head}${rows}</table><ul class="dim-defs">${defs}</ul></details>`}
 async function startAnalysis(body,jobTarget,reportTarget,owner){if(!$('#cloud-consent').checked)throw Error('请先确认将选中文本发送给当前 AI 服务。');const button=$('#analyze-paper')||$('#analyze-batch');if(button){if(button.disabled)throw Error('这个任务已经在进行中，请等待它完成。');button.disabled=true}try{const result=await api('/analyze',{...body,allow_cloud:true});const target=$(jobTarget);if(target)target.innerHTML=`<div class="job-bar"><span class="spinner"></span>任务已排队。报告与进度会自动保存。</div>`;notice('AI 任务已开始。你可以继续浏览，报告会保存在「我的发现」。');watchJob(result.job_id,jobTarget,reportTarget,owner);}finally{if(button)button.disabled=false}}
-function watchJob(id,jobTarget,reportTarget,owner){if(state.jobs.has(id))return;state.jobs.add(id);const poll=async()=>{try{const job=await api('/jobs/'+id);const el=$(jobTarget);if(el)el.innerHTML=`<div class="job-bar">${['queued','running'].includes(job.status)?'<span class="spinner"></span>':''}${esc(job.progress||job.status)}${job.error?'<p>'+esc(job.error)+'</p>':''}</div>`;if(['completed','partial','failed','interrupted'].includes(job.status)){state.jobs.delete(id);const here=jobOwnerMatches(owner);if(here){if(job.result.report&&$(reportTarget))$(reportTarget).innerHTML=reportView(job.result.report,job.result.report_id);else if(job.result.cards?.length&&$(reportTarget))$(reportTarget).innerHTML=job.result.cards.map(c=>reportView(c)).join('');}if(job.status==='completed')notice(here?'分析完成，报告已保存。':'分析完成，报告已保存到「我的发现」。');else notice((job.error||'部分论文未能完成，成功结果已保留。')+(here?'':' 报告可在「我的发现」中查看。'),job.status==='failed');return}setTimeout(poll,1800)}catch(error){state.jobs.delete(id);notice('任务状态查询失败：'+error.message+'。可在我的发现中查看已保存的报告。',true)}};poll();}
+function watchJob(id,jobTarget,reportTarget,owner,onDone){
+// `owner` decides whether the report belongs to the page the reader is
+// on now. `onDone` is called when the job reaches a finished status — for
+// the jobs whose work lands in the database rather than in a report, and
+// where the page has to be redrawn to show it.
+if(state.jobs.has(id))return;state.jobs.add(id);const poll=async()=>{try{const job=await api('/jobs/'+id);const el=$(jobTarget);if(el)el.innerHTML=`<div class="job-bar">${['queued','running'].includes(job.status)?'<span class="spinner"></span>':''}${esc(job.progress||job.status)}${job.error?'<p>'+esc(job.error)+'</p>':''}</div>`;if(['completed','partial','failed','interrupted'].includes(job.status)){state.jobs.delete(id);const here=jobOwnerMatches(owner);if(here){if(job.result?.report&&$(reportTarget))$(reportTarget).innerHTML=reportView(job.result.report,job.result.report_id);else if(job.result?.cards?.length&&$(reportTarget))$(reportTarget).innerHTML=job.result.cards.map(c=>reportView(c)).join('');}
+if(typeof onDone==='function'){try{await onDone(job);}catch(error){notice(error.message,true);}return;}if(job.status==='completed')notice(here?'分析完成，报告已保存。':'分析完成，报告已保存到「我的发现」。');else notice((job.error||'部分论文未能完成，成功结果已保留。')+(here?'':' 报告可在「我的发现」中查看。'),job.status==='failed');return}setTimeout(poll,1800)}catch(error){state.jobs.delete(id);notice('任务状态查询失败：'+error.message+'。可在我的发现中查看已保存的报告。',true)}};poll();}
 function jobOwnerMatches(owner){if(!owner)return true;if(owner.scope==='paper')return state.page==='explorer'&&state.current?.key===owner.key;if(owner.scope==='batch')return state.page==='batch';if(owner.scope==='journal')return state.page==='journals';return true}
 async function renderBatch(){$('#content').innerHTML=intro('BATCH REVIEW','把论文放在一起，看看它们如何对话','订阅期刊的目录速刷、在库文献的期刊筛选、自己挑的组合——三种入口，同一套深度比较。')+`<div class="batch-tabs"><button data-batchmode="subscribed" class="active">订阅期刊速刷</button><button data-batchmode="library">在库文献速刷</button><button data-batchmode="custom">自定义速刷</button><button data-batchmode="corpus">用研究集合</button></div><div class="batch-columns"><section class="box" id="batch-source"></section><section><div class="box"><span class="section-kicker">YOUR READING SET</span><h2>这次一起读 <span id="set-count"></span></h2><div id="reading-set"></div><label class="field">阅读专题名称<input id="topic-name" type="text" placeholder="如：叙事沉浸与读者情绪"></label><div class="actions"><button id="save-topic" class="secondary">保存阅读专题</button></div><label class="field">整组追问（越具体，比较越有针对性）<textarea id="batch-question" placeholder="例如：这些研究对「读者参与」的操作化定义有哪些分歧？谁的证据更强？"></textarea></label>${cloudConsent()}<div class="actions"><button id="analyze-batch" class="primary">生成深度比较报告 ↗</button></div><p class="helper">每批最多 30 篇：先给每篇做证据提炼，再做跨文献比较；已验证的结果会缓存，缺少全文时单独标明。</p><div id="batch-job"></div></div></section></div><section id="batch-report"></section>`;
 let batchmode='subscribed',lastPicks=[],selected=new Set();
@@ -828,11 +834,15 @@ async function renderBridgeWorkspace(){
       // first session in the list, which is nothing when the list is
       // empty.
       state.bridgeSessionId=created.id;
-      notice('已开一个空会话。往材料架里放东西吧。');
+
+      setHashQuery(new URLSearchParams({session:created.id}));      notice('已开一个空会话。往材料架里放东西吧。');
       await renderBridgeWorkspace();
     });
     return;
   }
+  // A link may name the session to open.
+  const named=hashQuery().get('session');
+  if(named&&sessions.some(s=>s.id===named))state.bridgeSessionId=named;
   if(!sessions.some(s=>s.id===state.bridgeSessionId))state.bridgeSessionId=sessions[0]?sessions[0].id:'';
   if(!state.bridgeSessionId){
     host.innerHTML='<div class="workspace-empty"><p class="helper">没有可打开的探索会话。</p></div>';
@@ -902,7 +912,8 @@ async function renderBridgeWorkspace(){
     const corpusIds=[source,target].filter(Boolean);
     const created=await api('/bridge-sessions',{corpus_ids:corpusIds,title:'新的探索'});
     state.bridgeSessionId=created.id;
-    notice('已把材料放进新的探索会话。');
+
+    setHashQuery(new URLSearchParams({session:created.id}));    notice('已把材料放进新的探索会话。');
     await renderBridgeWorkspace();
   });
 
@@ -914,7 +925,7 @@ async function renderBridgeWorkspace(){
     note.textContent='正在找……';
     const started=await api('/bridge-sessions/'+state.bridgeSessionId+'/explore',{
       source_corpus_id:source||'',target_corpus_id:target||'',count:5});
-    watchJob(started.job_id,'#bridge-job-note','#bridge-suggestions',async()=>{
+    watchJob(started.job_id,'#bridge-job-note','#bridge-suggestions',null,async()=>{
       note.textContent='';
       await renderBridgeWorkspace();
     });
@@ -995,10 +1006,56 @@ async function renderBridgeWorkspace(){
     await api('/bridge-suggestions/'+button.dataset.delSuggestion,{},'DELETE');
     await renderBridgeWorkspace();
   }));
+  $('#bridge-suggestions').querySelectorAll('[data-challenge-suggestion]').forEach(button=>button.onclick=action(async()=>{
+    const id=button.dataset.challengeSuggestion;
+    button.disabled=true;
+    button.textContent='正在检验…';
+    try{
+      const started=await api('/bridge-suggestions/'+id+'/challenge',{count:4});
+      watchJob(started.job_id,null,null,null,async()=>{
+        await renderBridgeWorkspace();
+      });
+    }catch(error){
+      notice(error.message,true);
+      button.disabled=false;
+      button.textContent='检验它';
+    }
+  }));
   $('#bridge-suggestions').querySelectorAll('[data-set-status]').forEach(select=>select.onchange=action(async()=>{
     await api('/bridge-suggestions/'+select.dataset.setStatus,{evidence_status:select.value},'PATCH');
     await renderBridgeWorkspace();
   }));
+}
+
+const BRIDGE_CHALLENGE_KINDS=[['counterexample','反例'],['alternative_explanation','替代解释'],
+  ['boundary','适用边界'],['weaker_version','更弱但仍成立的版本']];
+const BRIDGE_CHALLENGE_OUTCOMES={refuted:'迁移不成立',narrowed:'成立，但比原先窄',
+  holds:'仍成立',untested:'无法判断（材料不足）'};
+
+function bridgeChallengeKindLabel(kind){return (BRIDGE_CHALLENGE_KINDS.find(k=>k[0]===kind)||[,kind||''])[1];}
+
+function challengeCard(suggestion){
+  const findings=suggestion.findings||[];
+  const outcome=suggestion.challenge_outcome||'';
+  const challenged=!!suggestion.challenged;
+  const outcomeClass={refuted:'refuted',narrowed:'narrowed',holds:'holds',untested:'untested'}[outcome]||'';
+  return `<div class="challenge ${challenged?'done':''}">
+    <div class="challenge-head">
+      <span class="challenge-label">检验</span>
+      ${challenged?`<span class="challenge-outcome ${esc(outcomeClass)}">${esc(BRIDGE_CHALLENGE_OUTCOMES[outcome]||outcome||'—')}</span>`
+        :'<span class="helper">还没有被检验过。</span>'}
+    </div>
+    ${suggestion.challenge_summary?`<p class="challenge-summary">${esc(suggestion.challenge_summary)}</p>`:''}
+    ${findings.length?`<div class="finding-list">${findings.map(finding=>`
+      <div class="finding ${finding.established?'established':''}">
+        <div class="finding-head"><span class="finding-kind">${esc(bridgeChallengeKindLabel(finding.kind))}</span>
+          ${finding.established?'':'<span class="finding-unproven" title="没有拿出材料里的引文，所以这条没有被证实">未证实</span>'}</div>
+        <strong>${esc(finding.title||'')}</strong>
+        <p>${esc(finding.detail||'')}</p>
+        ${finding.boundary?`<p class="finding-boundary">边界：${esc(finding.boundary)}</p>`:''}
+        ${(finding.quotes||[]).length?`<div class="finding-quotes">${finding.quotes.map(q=>`<blockquote>${esc(q)}</blockquote>`).join('')}</div>`:''}
+      </div>`).join('')}</div>`:''}
+  </div>`;
 }
 
 function suggestionCard(suggestion){
@@ -1013,10 +1070,12 @@ function suggestionCard(suggestion){
     </div>
     ${suggestion.status_note?`<p class="suggestion-note">${esc(suggestion.status_note)}</p>`:''}
     ${suggestion.notes?`<p class="suggestion-note">${esc(suggestion.notes)}</p>`:''}
+    ${challengeCard(suggestion)}
     <div class="suggestion-actions">
       <label class="field small">证据状态<select data-set-status="${esc(suggestion.id)}">
         ${BRIDGE_EVIDENCE.map(([value,label])=>`<option value="${value}"${suggestion.evidence_status===value?' selected':''}>${label}</option>`).join('')}
       </select></label>
+      <button class="secondary" data-challenge-suggestion="${esc(suggestion.id)}">检验它</button>
       <button class="link-button" data-keep-suggestion="${esc(suggestion.id)}">保留</button>
       <button class="secondary" data-promote-suggestion="${esc(suggestion.id)}">提升为正式线索</button>
       <button class="link-button" data-del-suggestion="${esc(suggestion.id)}">删掉</button>

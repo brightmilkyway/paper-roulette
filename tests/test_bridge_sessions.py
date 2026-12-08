@@ -103,10 +103,10 @@ def test_the_model_is_asked_and_the_answer_is_checked(client):
     import time
     for _ in range(100):
         job = client.get('/api/jobs/%s' % job_id).json()
-        if job.get('status') in ('done', 'error'):
+        if job.get('status') in ('completed', 'failed', 'partial'):
             break
         time.sleep(0.1)
-    assert job['status'] == 'done', job
+    assert job['status'] == 'completed', job
 
     detail = client.get('/api/bridge-sessions/%s' % session['id']).json()
     suggestions = detail['suggestions']

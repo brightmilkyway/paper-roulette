@@ -34,7 +34,12 @@ class Store:
             CREATE TABLE IF NOT EXISTS bridge_suggestions(id TEXT PRIMARY KEY, session_id TEXT, kind TEXT, title TEXT,
             detail TEXT, evidence_status TEXT, transformation TEXT,
             source_refs TEXT, target_refs TEXT, verdict TEXT,
-            notes TEXT, status_source TEXT, status_note TEXT, created TEXT, updated TEXT);
+            notes TEXT, status_source TEXT, status_note TEXT,
+            challenge_outcome TEXT, challenge_summary TEXT, challenged INTEGER,
+            created TEXT, updated TEXT);
+            CREATE TABLE IF NOT EXISTS bridge_findings(id TEXT PRIMARY KEY, suggestion_id TEXT, session_id TEXT,
+            kind TEXT, title TEXT, detail TEXT, quotes TEXT, established INTEGER,
+            boundary TEXT, source_refs TEXT, created TEXT, updated TEXT);
             CREATE TABLE IF NOT EXISTS corpora(id TEXT PRIMARY KEY, name TEXT, description TEXT, membership_mode TEXT,
                                                sources TEXT, filters TEXT, operations TEXT,
                                                corpus_version INTEGER, corpus_fingerprint TEXT,
@@ -48,7 +53,10 @@ class Store:
             db.execute("UPDATE jobs SET status='interrupted',error='应用已重启，请重新运行任务。' WHERE status IN ('queued','running')")
             # Older databases have no snapshot column. Adding one is safe:
             # the old rows keep working, they just have no snapshot.
-            for table, column, definition in (('corpora', 'warnings', 'TEXT'),
+            for table, column, definition in (('bridge_suggestions', 'challenge_outcome', 'TEXT'),
+                                              ('bridge_suggestions', 'challenge_summary', 'TEXT'),
+                                              ('bridge_suggestions', 'challenged', 'INTEGER'),
+                                              ('corpora', 'warnings', 'TEXT'),
                                               ('corpora', 'complete', 'INTEGER'),
                                               ('corpus_items', 'aliases', 'TEXT'),
                                               ('bridges', 'session_id', 'TEXT'),
@@ -602,13 +610,32 @@ class Store:
 
     # --- the suggestions a session produced ----------------------------------
 
-    def save_suggestion(self, data):
-        """Create or update one suggestion. Returns the stored row."""
+    def save_suggestion(self, data, only=None):
+        """Create or update one suggestion. Returns the stored row.
+
+        `only` names the fields to write. Without it the whole row is
+        written, which is what a create wants. With it, the fields that
+        are not named keep the values they had — so a caller that means
+        to change one thing does not have to say everything else.
+        """
         suggestion_id = str(data.get('id') or '') or uuid.uuid4().hex
-        session_id = str(data.get('session_id') or '')
         with self.db() as db:
             existing = db.execute('SELECT id FROM bridge_suggestions WHERE id=?',
                                   (suggestion_id,)).fetchone()
+            if existing and only:
+                stored = db.execute('SELECT * FROM bridge_suggestions WHERE id=?',
+                                    (suggestion_id,)).fetchone()
+                current = dict(stored)
+                for field, value in data.items():
+                    if field in ('id', 'only'):
+                        continue
+                    current[field] = value
+                data = current
+            # Read after the branch: a partial update does not carry a
+            # session id, and taking it from before the branch wrote an
+            # empty one — which took the suggestion out of its session's
+            # own list while it was still reachable by id.
+            session_id = str(data.get('session_id') or '')
             row = (suggestion_id, session_id,
                    str(data.get('kind') or '')[:80],
                    str(data.get('title') or '')[:600],
@@ -620,16 +647,23 @@ class Store:
                    str(data.get('verdict') or '')[:80],
                    str(data.get('notes') or '')[:4000],
                    str(data.get('status_source') or '')[:40],
-                   str(data.get('status_note') or '')[:400])
+                   str(data.get('status_note') or '')[:400],
+                   # The outcome of the challenge this suggestion was put
+                   # through, and whether it has been through one.
+                   str(data.get('challenge_outcome') or '')[:80],
+                   str(data.get('challenge_summary') or '')[:4000],
+                   1 if data.get('challenged') else 0)
             if existing:
                 db.execute('UPDATE bridge_suggestions SET session_id=?,kind=?,title=?,detail=?,'
                            'evidence_status=?,transformation=?,source_refs=?,target_refs=?,verdict=?,'
-                           'notes=?,status_source=?,status_note=?,updated=? WHERE id=?',
+                           'notes=?,status_source=?,status_note=?,challenge_outcome=?,challenge_summary=?,'
+                           'challenged=?,updated=? WHERE id=?',
                            row[1:] + (now(), suggestion_id))
             else:
                 db.execute('INSERT INTO bridge_suggestions(id,session_id,kind,title,detail,evidence_status,'
                            'transformation,source_refs,target_refs,verdict,notes,status_source,status_note,'
-                           'created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                           'challenge_outcome,challenge_summary,challenged,created,updated) '
+                           'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                            row + (now(), now()))
         return self.suggestion(suggestion_id)
 
@@ -657,10 +691,76 @@ class Store:
             except ValueError:
                 value = []
             data[field] = value if isinstance(value, list) else []
+        # The flag is a boolean. The column was added as TEXT, so it holds
+        # '0' and '1' — and a non-empty string is true in the browser, so
+        # every suggestion looked as if it had been challenged. The string
+        # is read as the number it stands for: `bool('0')` is true.
+        value = data.get('challenged')
+        if isinstance(value, str):
+            value = value.strip() not in ('', '0', 'false', 'False', 'no')
+        data['challenged'] = bool(value)
+        return data
+
+    # --- the findings of a challenge ------------------------------------------
+
+    def save_finding(self, data):
+        """Create or update one finding. Returns the stored row."""
+        finding_id = str(data.get('id') or '') or uuid.uuid4().hex
+        with self.db() as db:
+            existing = db.execute('SELECT id FROM bridge_findings WHERE id=?',
+                                  (finding_id,)).fetchone()
+            row = (finding_id,
+                   str(data.get('suggestion_id') or ''),
+                   str(data.get('session_id') or ''),
+                   str(data.get('kind') or '')[:80],
+                   str(data.get('title') or '')[:600],
+                   str(data.get('detail') or '')[:8000],
+                   json.dumps(data.get('quotes') or [], ensure_ascii=False),
+                   1 if data.get('established') else 0,
+                   str(data.get('boundary') or '')[:1000],
+                   json.dumps(data.get('source_refs') or [], ensure_ascii=False))
+            if existing:
+                db.execute('UPDATE bridge_findings SET suggestion_id=?,session_id=?,kind=?,title=?,'
+                           'detail=?,quotes=?,established=?,boundary=?,source_refs=?,updated=? WHERE id=?',
+                           row[1:] + (now(), finding_id))
+            else:
+                db.execute('INSERT INTO bridge_findings(id,suggestion_id,session_id,kind,title,detail,'
+                           'quotes,established,boundary,source_refs,created,updated) '
+                           'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                           row + (now(), now()))
+        return self.finding(finding_id)
+
+    def finding(self, finding_id):
+        with self.db() as db:
+            row = db.execute('SELECT * FROM bridge_findings WHERE id=?', (finding_id,)).fetchone()
+        return self._finding_row(row) if row else None
+
+    def findings(self, suggestion_id=None):
+        with self.db() as db:
+            if suggestion_id:
+                rows = list(db.execute('SELECT * FROM bridge_findings WHERE suggestion_id=? '
+                                       'ORDER BY created DESC', (suggestion_id,)))
+            else:
+                rows = list(db.execute('SELECT * FROM bridge_findings ORDER BY created DESC'))
+        return [self._finding_row(row) for row in rows]
+
+    @staticmethod
+    def _finding_row(row):
+        data = dict(row)
+        for field in ('quotes', 'source_refs'):
+            try:
+                value = json.loads(data.get(field) or '[]')
+            except ValueError:
+                value = []
+            data[field] = value if isinstance(value, list) else []
+        data['established'] = bool(data.get('established'))
         return data
 
     def delete_suggestion(self, suggestion_id):
         with self.db() as db:
+            # The findings go with it: they point at a suggestion that is
+            # no longer there.
+            db.execute('DELETE FROM bridge_findings WHERE suggestion_id=?', (suggestion_id,))
             db.execute('DELETE FROM bridge_suggestions WHERE id=?', (suggestion_id,))
 
     def bridge(self, bridge_id):
