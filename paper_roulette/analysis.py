@@ -1832,6 +1832,78 @@ class Analyzer:
             'provider': self._settings.provider, 'usage': audit['usage'], 'audit': audit,
         })
 
+    def _comparability(self, digests: list[dict], question: str,
+                       requests: list[dict], warnings: list[str]) -> dict:
+        """Which papers can be set against each other, and on what grounds.
+
+        Returns ``{'comparable': bool, 'basis': str, 'pairs': [...],
+        'not_comparable': [...], 'note': str}``.
+
+        The point is that a batch may be worth reading together without every
+        pair in it being comparable. A comparison that should not have been
+        made cannot be told from a real one once it is in the report, so this
+        runs before any dimension is filled and its answer constrains what the
+        later stages may claim.
+
+        A failure here does not stop the synthesis. It records that no
+        comparability judgement was made, which the report states — rather than
+        proceeding as though everything were comparable, which is the default
+        the proposal's §2.5 warns about.
+        """
+        from . import relations as _relations
+
+        if len(digests) < 2:
+            return {'comparable': True, 'basis': '', 'pairs': [], 'not_comparable': [],
+                    'note': '只有一篇，不涉及可比性判断。', 'judged': False}
+        task = (
+            '你要判断这批论文**哪些之间可以比较、哪些不能**，以及为什么。'
+            '这一步先于任何具体维度的比较。\n'
+            '可以比较不等于结论一致：两篇结论相反但研究同一问题的论文是可以比较的。'
+            '不可比指的是对象、尺度、时间、语言、测量工具或证据层级（全文 vs 摘要）对不齐，'
+            '以致放在一起说会误导读者。\n'
+            '只返回 JSON：{"can_be_compared": true 或 false,'
+            '"basis":"这批文献在什么意义上可以放在一起（说清共享的问题或对象）",'
+            '"pairs":[{"a":"key","b":"key","comparable":true 或 false,"why":"依据"}],'
+            '"note":"读者需要知道的可比性限制"}\n'
+            '规则：① 逐对判断只给**有实质问题**的配对，不必穷举所有组合；'
+            '② 判为不可比时必须说明是哪一项对不齐，不要只说「不同」；'
+            '③ 若整批都无法比较，can_be_compared 返回 false 并在 basis 里说明；'
+            '④ 材料本身是摘要级的论文，其证据层级与全文论文不同，'
+            '把它们与全文论文并列比较时要在 note 里说明——但**这不自动构成不可比**，'
+            '要看比较的是什么。'
+        )
+        data = {'question': question, 'papers': digests}
+        try:
+            raw = self._call('synth:compare', data, task, requests, max_tokens=3000)
+        except AnalysisError as exc:
+            warnings.append('未能判断文献之间的可比性（%s），报告按全部可比处理并标明这一点。'
+                            % str(exc)[:120])
+            return {'comparable': True, 'basis': '', 'pairs': [], 'not_comparable': [],
+                    'note': '未做可比性判断。', 'judged': False}
+
+        known = {row.get('key') for row in digests if isinstance(row, dict)}
+        pairs, not_comparable = [], []
+        for row in raw.get('pairs') or []:
+            if not isinstance(row, dict):
+                continue
+            a, b = str(row.get('a') or ''), str(row.get('b') or '')
+            # A pair naming a paper that is not in this batch cannot be
+            # reported: it would point the reader at a comparison that was
+            # never made.
+            if a not in known or b not in known or a == b:
+                continue
+            entry = {'a': a, 'b': b, 'why': str(row.get('why') or '')[:400]}
+            if row.get('comparable') is False:
+                not_comparable.append(entry)
+            else:
+                pairs.append(entry)
+        return {'comparable': raw.get('can_be_compared') is not False,
+                'basis': str(raw.get('basis') or '')[:600],
+                'pairs': pairs,
+                'not_comparable': not_comparable,
+                'note': str(raw.get('note') or '')[:600],
+                'judged': True}
+
     def synthesize(self, cards: list[dict], question: str = '',
                    evidence_by_key: dict | None = None) -> dict:
         """Cross-paper synthesis.
@@ -1907,7 +1979,14 @@ class Analyzer:
             digests.append(portrait)
         by_key = {d['key']: d for d in digests if d['key']}
 
-        # --- S1: dimension discovery ------------------------------------------
+        # --- S1: comparability -------------------------------------------------
+        # Which papers can be compared with which at all, and on what basis.
+        # Asked before the dimensions are designed, because it constrains what
+        # they may compare: a dimension built by comparing two papers that
+        # cannot be compared produces a contrast no later stage can undo.
+        comparability = self._comparability(digests, question, requests, warnings)
+
+        # --- S2: dimension discovery ------------------------------------------
         max_dims = max(2, min(6, len(cards)))
         schema_task = (
             '你在为一批已逐篇读过的论文设计「比较维度」。你看到的不是原文，而是每篇的《研究设计画像》：'
@@ -1956,7 +2035,7 @@ class Analyzer:
                            'output_format': '一句陈述', 'tension': '未知'}]
             warnings.append('模型未提出可用的比较维度，已退回默认维度。')
 
-        # --- S2: per-dimension cells and contrasts -----------------------------
+        # --- S3: per-dimension cells and contrasts -----------------------------
         dim_task = (
             '只处理 data.dimension 指定的一个维度。输入是若干篇论文在该维度上的证据切片'
             '（每条含 key/page/quote/source/claim）与全部论文的画像。\n'
@@ -2093,7 +2172,7 @@ class Analyzer:
             if not dimension_ok:
                 warnings.append('维度「%s」本轮没有产出，报告中标为资料不足。' % dimension['name'])
 
-        # --- S3: conflict triage ----------------------------------------------
+        # --- S4: conflict triage ----------------------------------------------
         triage_task = (
             '输入是上一阶段各维度的对照论断与其证据。你的任务不是再比较，而是对每条对照做裁决。\n'
             '只返回 JSON：{"verdicts":[{"ref":"原样回填对照的 ref",'
@@ -2135,6 +2214,20 @@ class Analyzer:
                                        if not pair_keys or item['key'] in pair_keys][:6]
             triage_input.append(row)
         verdict_map: dict[str, dict] = {}
+        # A lookup from an unordered paper pair to the reason it was judged not
+        # comparable, so a contrast over that pair can be caught.
+        blocked_pairs = {frozenset((row['a'], row['b'])): row['why']
+                         for row in comparability['not_comparable']}
+        by_ref_pairs = {contrast['ref']: {str(k) for k in (contrast.get('pairs') or [])
+                                          for k in (k if isinstance(k, list) else [k])}
+                        for contrast in contrasts if contrast.get('ref')}
+
+        def _blocked_pair(ref: str) -> str:
+            keys = by_ref_pairs.get(ref) or set()
+            for pair, why in blocked_pairs.items():
+                if set(pair) <= keys and len(keys) <= len(pair) + 1:
+                    return why
+            return ''
         if triage_input:
             try:
                 raw = self._call('synth:triage', {'question': question, 'contrasts': triage_input},
@@ -2153,6 +2246,18 @@ class Analyzer:
                         row.get('not_comparable_reason'))
                     if checked['problem']:
                         warnings.append(checked['problem'])
+                    # A pair already judged not comparable in S1 cannot come
+                    # back as a disagreement here. The later stage does not get
+                    # to overrule the earlier one: if it could, the
+                    # comparability judgement would be decoration.
+                    if checked['verdict'] == 'genuine_disagreement':
+                        blocked = _blocked_pair(ref)
+                        if blocked:
+                            checked['verdict'] = 'not_comparable'
+                            checked['type'] = ''
+                            checked['reason'] = blocked
+                            warnings.append('对照 %s 的两篇在可比性判断中已被判为不可比（%s），'
+                                            '本处不再作为分歧报告。' % (ref, blocked))
                     kind = checked['verdict']
                     try:
                         strength = max(0, min(10, int(row.get('strength') or 0)))
@@ -2169,7 +2274,7 @@ class Analyzer:
         for contrast in contrasts:
             contrast['verdict'] = verdict_map.get(contrast['ref'], {})
 
-        # --- S4: argument line and gaps ---------------------------------------
+        # --- S5: argument line and gaps ---------------------------------------
         argument_task = (
             '输入：①这批文献的研究设计画像；②各维度的对照论断与置信度；③冲突裁决结果；④这些论断所依据的引文。\n'
             '只返回 JSON：{"argument":"这批文献合起来能支撑什么论证——它们各自回答了这个问题的哪一部分、'
@@ -2218,7 +2323,7 @@ class Analyzer:
         except AnalysisError as exc:
             warnings.append('论证线阶段失败，报告缺少综合论证：' + str(exc)[:140])
 
-        # --- S5: assemble (local; section headings are the discovered dimensions) --
+        # --- S6: assemble (local; section headings are the discovered dimensions) --
         def cite(items):
             out = []
             for item in items or []:
@@ -2367,6 +2472,7 @@ class Analyzer:
             'dimensions': [d['name'] for d in dimensions],
             'matrix': {'dimensions': dimensions, 'cells': matrix_cells},
             'conflicts': conflicts,
+            'comparability': comparability,
             'retrieval': retrieval_stats,
             'warnings': list(dict.fromkeys(warnings)), 'question': question,
             'model': self._settings.model, 'provider': self._settings.provider,

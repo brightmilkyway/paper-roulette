@@ -409,14 +409,29 @@ def argument_response():
             'unresolved': [{'text': '测量对象不同导致的不可比。', 'type': 'scale_mismatch'}]}
 
 
+def comparability_response():
+    """The comparability answer. A and B are comparable; that is the default
+    case, and the tests that care about a blocked pair set their own."""
+    return {'can_be_compared': True, 'basis': '两篇研究同一问题。',
+            'pairs': [], 'note': ''}
+
+
 def staged_handler(calls, *, assert_budget=True):
-    """A model that answers each of the six stages in turn."""
+    """A model that answers each stage in turn.
+
+    The stage is told apart by the task text where two stages send the same
+    JSON shape: the comparability call and the dimension-discovery call both
+    carry `papers` and nothing else.
+    """
     def handler(request):
         payload = json.loads(request.content)
         data = json.loads(payload['messages'][1]['content'])
+        task = json.dumps(payload['messages'], ensure_ascii=False)
         calls.append(payload)
         if assert_budget:
             assert sum(len(m['content']) for m in payload['messages']) <= MAX_INPUT_CHARS
+        if '哪些之间可以比较' in task:
+            return response(comparability_response())
         if 'papers' in data and 'contrasts' not in data and 'dimension' not in data and 'slices' not in data:
             return response(schema_response())
         if 'dimension' in data:
@@ -434,8 +449,9 @@ def test_synthesis_discovers_dimensions_and_keeps_original_cards(settings):
     cards = [make_card(chr(65 + n)) for n in range(6)]
     calls = []
     result = analyzer(staged_handler(calls)).synthesize(cards, 'Where do these methods differ?')
-    # One schema call, one per dimension, then triage and argument.
-    assert len(calls) == 4, [json.loads(c['messages'][1]['content']).keys() for c in calls]
+    # Comparability, one schema call, one per dimension, then triage and
+    # argument.
+    assert len(calls) == 5, [json.loads(c['messages'][1]['content']).keys() for c in calls]
     assert result['cards'] == cards
     assert len(result['source_keys']) == 6
     assert result['kind'] == 'batch'
