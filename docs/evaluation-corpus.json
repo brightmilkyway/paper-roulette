@@ -1,0 +1,13 @@
+{
+  "schema_version": "1.0",
+  "generated_on": null,
+  "note": "跨学科测试集清单。**当前为空**——这是待填的清单，不是已达成的数据。填入规则与覆盖要求见 docs/schemas/evaluation-protocol.md §1；`python -m pytest tests/test_evaluation_protocol.py` 会按那些规则校验本文件。",
+  "rules": {
+    "category": "必须是 evaluation_protocol.REQUIRED_CATEGORIES 里的键，每类至少 3 篇，总数 40–60",
+    "licence": "许可证原文标识（如 CC-BY-4.0 / CC0-1.0）。**能公开下载不等于可以使用**",
+    "licence_source": "许可证是从哪里读到的（URL 或文件路径）。必填：结论必须可追溯",
+    "full_text": "true 表示已取得完整文本。只有摘要的论文不能进入本语料",
+    "review_type": "category=review 时必填；语料需覆盖至少 4 种，且至少一种是不需要检索式的类型"
+  },
+  "papers": []
+}
