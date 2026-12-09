@@ -34,6 +34,9 @@ from __future__ import annotations
 
 import re
 
+from . import document_profile
+from . import field_status
+
 # ---------------------------------------------------------------------------
 # Field vocabulary
 # ---------------------------------------------------------------------------
@@ -412,12 +415,17 @@ def _score_field(field: str, text: str) -> int:
 
 
 def _extract_local(field: str, candidates: list[dict], segments: list[dict],
-                   used: set[tuple]) -> tuple[str, list[dict], str]:
+                   used: set[tuple], coverage: object = 'fulltext') -> tuple[str, list[dict], str]:
     """Pick the best sentence for one field. Returns (value, evidence, status).
 
     The value keeps the original-language quote inside a Chinese frame: the
     local rule extractor cannot translate, and a translated paraphrase would
     no longer be verifiable.
+
+    When nothing is found, the status says *why* — see ``field_status``. With
+    abstract-only material the honest answer is ``source_incomplete``, not
+    ``not_reported``: the second would claim the author omitted something,
+    which thin material cannot establish.
     """
     best = None
     best_score = 0
@@ -430,14 +438,15 @@ def _extract_local(field: str, candidates: list[dict], segments: list[dict],
         if score > best_score:
             best, best_score = row, score
     if best is None:
-        return '', [], 'no_evidence'
+        return '', [], field_status.absence_status(coverage)
     quote = best['quote']
     if not _verify(quote, best['source'], best['page'], segments):
-        return '', [], 'no_evidence'
+        return '', [], field_status.absence_status(coverage)
     used.add((best['source'], best['page'], best['index']))
     frame = _FIELD_FRAMES.get(field, FIELD_LABELS.get(field, field))
     value = frame + quote
-    return value, [{'key': '', 'page': best['page'], 'quote': quote, 'source': best['source']}], 'grounded'
+    return value, [{'key': '', 'page': best['page'], 'quote': quote,
+                    'source': best['source']}], field_status.PRESENT
 
 
 # ---------------------------------------------------------------------------
@@ -517,10 +526,11 @@ def _harvest(card: dict, fields: list[str], segments: list[dict], key: str) -> d
                     continue
                 if evidence_entries:
                     # A verified claim always beats an unverified one.
-                    harvested[field] = {'value': text, 'status': 'grounded',
+                    harvested[field] = {'value': text, 'status': field_status.PRESENT,
                                         'evidence': evidence_entries}
                 elif field not in harvested:
-                    harvested[field] = {'value': text, 'status': 'uncertain', 'evidence': []}
+                    harvested[field] = {'value': text, 'status': field_status.UNCERTAIN,
+                                        'evidence': []}
     return harvested
 
 
@@ -550,9 +560,10 @@ def build_ledger(paper: dict, evidence: dict, *, analyzer=None, question: str = 
     warnings: list[str] = []
 
     if coverage in ('abstract', 'metadata'):
-        warnings.append('仅基于摘要/元数据：多数字段将标记为 no_evidence，不能当作已读全文的结论。')
+        warnings.append('仅基于摘要/元数据：多数字段将标记为 source_incomplete，'
+                        '不能当作已读全文的结论，更不能说作者没有报告。')
     if not segments:
-        warnings.append('没有任何可验证的正文或摘要，所有字段均为 no_evidence。')
+        warnings.append('没有任何可验证的正文或摘要，所有字段均为 source_incomplete。')
     elif coverage not in ('fulltext',):
         warnings.append('证据覆盖不完整（%s），字段内容仅代表已读到的部分。' % coverage)
 
@@ -567,25 +578,45 @@ def build_ledger(paper: dict, evidence: dict, *, analyzer=None, question: str = 
         if field in harvested:
             entry = harvested[field]
         else:
-            value, entries, status = _extract_local(field, candidates, segments, used)
+            value, entries, status = _extract_local(field, candidates, segments, used,
+                                                    coverage)
             entry = {'value': value, 'status': status, 'evidence': entries}
         for item in entry['evidence']:
             item['key'] = item.get('key') or key
-        fields[field] = {'value': entry.get('value') or '', 'status': entry.get('status') or 'no_evidence',
+        fields[field] = {'value': entry.get('value') or '',
+                         'status': field_status.normalise(entry.get('status')),
                          'evidence': entry.get('evidence') or []}
 
-    filled = sum(1 for entry in fields.values() if entry['status'] == 'grounded')
+    counts = field_status.count_by_status(fields)
+    filled = counts[field_status.PRESENT]
     total = len(fields)
     ratio = round(filled / total, 4) if total else 0.0
     if filled == 0:
         warnings.append('本篇没有任何字段获得可逐字验证的证据。')
+    # A report that says "the author did not report this" is making a claim
+    # about the paper. It may only be made when the whole text was read, so
+    # the count of such fields is stated together with what was available.
+    if counts[field_status.SOURCE_INCOMPLETE]:
+        warnings.append('%d 个字段因材料不足以判断（当前覆盖度：%s），'
+                        '这些字段不代表作者没有报告。'
+                        % (counts[field_status.SOURCE_INCOMPLETE], coverage))
     if any(item['source'] == 'pdf' for entry in fields.values() for item in entry['evidence']):
         warnings.append('页码为 PDF 物理页（从1起），不是印刷页码。')
     warnings.append('字段取值保留原文直引：本地规则抽取不做翻译，也不做语义改写。')
 
     return {'paper_key': key, 'title': title, 'kind': kind, 'coverage': coverage,
+            'schema_version': '2.0',
+            # The single-value kind above is kept for the fields sets and for
+            # old readers. It answers one question ("which field set applies");
+            # the profile answers three, and says when its answer is only a
+            # migration rather than a judgement. See document_profile.py.
+            'document_profile': document_profile.build(
+                key, kind=kind, evidence=evidence, warnings=['三轴分类尚未做：'
+                                                             '当前只从旧类型迁移了研究画像。'],
+            ),
             'question': question if isinstance(question, str) else '',
             'fields': fields, 'filled': filled, 'total': total,
+            'status_counts': counts,
             'coverage_ratio': ratio, 'warnings': list(dict.fromkeys(warnings))}
 
 
@@ -594,6 +625,11 @@ def build_ledger(paper: dict, evidence: dict, *, analyzer=None, question: str = 
 # ---------------------------------------------------------------------------
 
 #: Ledger field -> analysis-card heading.
+#:
+#: `argument_structure` used to map to 跨学科迁移, which is not what it is:
+#: the paper's own argument structure is not a transfer to another discipline.
+#: A card built with that mapping showed a paper's argument organisation under
+#: a heading promising cross-disciplinary transfer.
 _CARD_HEADINGS: list[tuple[str, str]] = [
     ('research_question', '核心问题'),
     ('theoretical_framework', '理论概念'),
@@ -604,11 +640,24 @@ _CARD_HEADINGS: list[tuple[str, str]] = [
     ('operationalization', '方法操作化'),
     ('assumptions', '隐含假设'),
     ('limitations', '局限'),
-    ('argument_structure', '跨学科迁移'),
+    ('argument_structure', '论证结构'),
     ('findings', '主要发现'),
     ('scope_and_inclusion', '主要发现'),
     ('gaps', '主要发现'),
 ]
+
+
+#: What an empty field says, per status. These are different sentences because
+#: they are different findings: "the author did not report this" is a claim
+#: about the paper, and the others are claims about what was read. Saying
+#: 「资料不足」 for all of them was the conflation this replaces.
+_EMPTY_CLAIMS: dict[str, str] = {
+    field_status.NOT_APPLICABLE: '这一项对该研究类型不适用，缺失不构成缺陷。',
+    field_status.NOT_REPORTED: '已读全文，作者未报告这一项。',
+    field_status.NOT_FOUND: '在已读取的材料中没有找到这一项。',
+    field_status.SOURCE_INCOMPLETE: '当前材料不足以判断这一项，不代表作者没有报告。',
+    field_status.UNCERTAIN: '这一项存在歧义，或资料不足以判断。',
+}
 
 
 def ledger_to_analysis_card(ledger: dict) -> dict:
@@ -630,7 +679,8 @@ def ledger_to_analysis_card(ledger: dict) -> dict:
         if not isinstance(entry, dict):
             continue
         value = _text_of(entry.get('value')).strip()
-        status = _text_of(entry.get('status'))
+        status = field_status.normalise(entry.get('status'))
+        review = field_status.needs_review(entry.get('status'))
         evidence = []
         for item in entry.get('evidence') or []:
             if not isinstance(item, dict):
@@ -640,15 +690,21 @@ def ledger_to_analysis_card(ledger: dict) -> dict:
                              'quote': _text_of(item.get('quote')),
                              'source': item.get('source'),
                              'verified': True})
-        if status == 'grounded' and evidence:
+        if field_status.is_grounded(entry.get('status')) and evidence:
             buckets.setdefault(heading, []).append(
                 {'text': value, 'kind': 'source', 'evidence': evidence})
         elif value:
             buckets.setdefault(heading, []).append(
                 {'text': value, 'kind': 'uncertain', 'evidence': []})
         else:
+            text = _EMPTY_CLAIMS.get(status, _EMPTY_CLAIMS[field_status.UNCERTAIN])
+            if review:
+                # A migrated `no_evidence` never said which of the two facts it
+                # meant, so the reader is told the record does not say.
+                text += '（旧记录未区分「作者未报告」与「未找到」，需人工确认。）'
             buckets.setdefault(heading, []).append(
-                {'text': '现有资料不足，尚无可验证的结论。', 'kind': 'uncertain', 'evidence': []})
+                {'text': text, 'kind': 'uncertain', 'evidence': [],
+                 'field_status': status, 'needs_review': review})
 
     headings = []
     for _, heading in _CARD_HEADINGS:

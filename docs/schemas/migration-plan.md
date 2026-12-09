@@ -1,7 +1,8 @@
 # 旧数据迁移方案
 
-状态：**设计初稿，未实施**
-日期：2026-12-08
+状态：**读取层已实施**（`paper_roulette/migrate.py`，2026-12-09）；
+`reports.result` 的批量改写与 Zotero 笔记标注**未实施**（本轮不写回数据）
+日期：2026-12-08（2026-12-09 更新状态）
 相关：`docs/ADR-019.md`、`docs/schemas/document-profile-schema.md`、
 `docs/schemas/evidence-model.md`、`docs/schemas/argument-graph-schema.md`
 
@@ -111,9 +112,14 @@
 
 ## 4. 待核
 
-- **`reports.result` 里的旧账本是否都要迁。** 报告是当时的记录，也可以选择
-  「旧报告保持 v1 原样只读，新报告写 v2」。两种做法都合理，需定。
+- **`reports.result` 里的旧账本是否都要迁。** 已实施的读取层要求调用方显式经过
+  `migrate.migrate_card()`。目前报告读取路径尚未接上——旧报告原样返回，
+  新报告本身就带 v2 字段。这一步要不要做、做在读取层还是写入层，需定。
 - **写在 Zotero 里的 note 是否要标注版本。** 界面上标容易，
   但改 note 内容等于动用户的文献库，本轮倾向不动。
-- **`pages_read`/`total_pages` 是否可从旧报告的页码反推。** 可能可以
-  （最大页码），但那不等于 `total_pages`，倾向不推。
+- **`pages_read`/`total_pages` 是否可从旧报告的页码反推。** 不做。
+  最高页码是文本到达的位置，不是论文长度，推出来的数字会被当成事实。
+- **实测记录**：v1 账本没有页数字段，所以 `coverage_object` 在只拿到覆盖度字符串时
+  沿用记录自己的断言（`fulltext` → `full_text: true`），页数留 None。
+  早期实现让 `fulltext` 记录返回 `full_text: false`，与它旁边的字段自相矛盾——
+  读者无法判断工具想说的是哪一句。

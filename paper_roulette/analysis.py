@@ -22,6 +22,8 @@ import httpx
 import yaml
 
 from . import figures as figure_scan
+from . import argument_graph
+from . import field_status
 from .ledger import build_ledger, ledger_to_analysis_card
 
 MAX_SOURCE_CHARS = 90_000
@@ -618,7 +620,12 @@ def _portrait_from_ledger(card: dict) -> dict | None:
             if not isinstance(field, dict):
                 continue
             value = str(field.get('value') or '').strip()
-            if not value or field.get('status') == 'no_evidence':
+            # A field with no verified quote behind it is not evidence, so it
+            # does not enter the portrait whatever its status says. The status
+            # vocabulary has six values now, and only `present` means a quote
+            # exists — comparing against one old value would let a migrated
+            # `no_evidence` through as if it were a finding.
+            if not value or field_status.normalise(field.get('status')) != field_status.PRESENT:
                 continue
             evidence = field.get('evidence') or []
             first = evidence[0] if evidence and isinstance(evidence[0], dict) else {}
@@ -647,7 +654,15 @@ def _portrait_from_ledger(card: dict) -> dict | None:
         # quietly answer a different question.
         'a': take('assumptions'),
         'l': take('limitations'),
-        'm': take('findings', 'argument_structure'),
+        # Findings and the paper's argument structure are separate keys.
+        # They used to share `m`, which the synthesis prompt then described as
+        # interdisciplinary transfer — so one key meant three different things
+        # depending on which stage was reading it. A paper's own argument
+        # structure is not a finding about the world and is not a transfer to
+        # another discipline; a comparison built on the merged value cannot say
+        # which of the three a dimension came from.
+        'f': take('findings'),
+        'arg': take('argument_structure'),
     }
 
 
@@ -745,12 +760,18 @@ def _digest(card: dict, per_field: int = 200) -> dict:
         'key': keys[0] if keys else '',
         'title': str(card.get('title') or '')[:120],
         'coverage': str(card.get('coverage') or 'unknown'),
+        'kind': str(card.get('kind') or 'unknown'),
         'q': pick('核心问题'),
         'c': pick('理论概念'),
         'o': pick('方法操作化'),
         'a': pick('隐含假设'),
         'l': pick('局限'),
-        'm': pick('跨学科迁移'),
+        # The same two keys the ledger portrait produces. The old version read
+        # 跨学科迁移 here while the ledger read findings — so a card with a
+        # ledger and a card without one put different things under the same
+        # key, and the comparison could not tell which it had.
+        'f': pick('主要发现'),
+        'arg': pick('论证结构'),
     }
 
 
@@ -1274,8 +1295,14 @@ class Analyzer:
                         # so it is supported by text rather than a guess.
                         claim['kind'] = 'source'
         audit = self._audit(requests)
+        # The graph is projected from the claims that already passed verbatim
+        # verification, so it adds structure without adding a model call. Its
+        # nodes keep the attribution the stage decided: what the tool inferred
+        # is the tool's, not the author's.
+        graph = argument_graph.from_sections(sections, paper_key=key, structure=structure)
         result = {'title': str(paper.get('title') or key), 'kind': 'paper', 'sections': sections,
                   'structure': structure,
+                  'argument_graph': graph,
                   'figures': figure_scan.to_public(figure_scan_result),
                   'coverage': coverage, 'warnings': list(dict.fromkeys(warnings)), 'model': self._settings.model,
                   'provider': self._settings.provider, 'usage': audit['usage'], 'source_keys': [key],
@@ -1588,8 +1615,11 @@ class Analyzer:
         max_dims = max(2, min(6, len(cards)))
         schema_task = (
             '你在为一批已逐篇读过的论文设计「比较维度」。你看到的不是原文，而是每篇的《研究设计画像》：'
-            'q 核心问题 / c 理论概念（含它如何定义概念）/ o 方法操作化 / a 隐含假设 / l 作者自陈局限 / '
-            'm 跨学科迁移 / coverage 证据范围。研究问题见 data.question。\n'
+            'q 核心问题 / c 理论概念（含它如何定义概念）/ o 方法操作化 / s 分析单位与情境 / '
+            'a 隐含假设 / l 作者自陈局限 / f 主要发现 / arg 该篇自己的论证结构 / coverage 证据范围。'
+            '研究问题见 data.question。\n'
+            '注意 f 与 arg 是两件事：f 是论文得出的结论，arg 是它分几步推进、怎么推的。'
+            '一维维度若取自 arg，比较的是论证组织方式；若取自 f，比较的是结论本身——不要在同一个维度里混用两者。\n'
             '只返回 JSON：{"dimensions":[{"name":"维度名（≤12字，从内容长出来的中文短语）",'
             '"definition":"这个维度在比较什么、为什么对这批文献有区分力（必须点名至少两个画像上取值不同的 key）",'
             '"output_format":"该维度的单元格该怎么写","specificity":1到5的整数,'

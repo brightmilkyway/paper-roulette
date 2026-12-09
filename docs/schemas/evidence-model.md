@@ -1,7 +1,8 @@
 # 证据与来源模型（EvidenceRecord）
 
-状态：**设计初稿，未实施**
-日期：2026-12-08
+状态：**六值缺失状态已实施**（`paper_roulette/field_status.py`，2026-12-09）；
+新增 source 类型（`metadata`/`user_note`）与 `locator` 字段仍为**设计初稿，未实施**
+日期：2026-12-08（2026-12-09 更新状态）
 相关：`docs/ADR-019.md`、`docs/schemas/argument-graph-schema.md`、
 `docs/schemas/document-profile-schema.md`、`docs/compliance-remediation.md`
 
@@ -80,10 +81,11 @@ schema v2 不能破坏其中任何一条。
 
 **这是「约束落在执行层」的具体做法**——不靠提示词提醒，靠读回时的检查。
 
-## 5. 信息缺失状态：六值（本方案新增）
+## 5. 信息缺失状态：六值（**已实施**）
 
-AGRA 提案 §11.5 要求统一六值。当前只有三值（`grounded`/`uncertain`/`no_evidence`），
-**区分不开「作者没报告」与「我们没读到」**。改为：
+状态：2026-12-09 实施于 `paper_roulette/field_status.py`。
+AGRA 提案 §11.5 要求统一六值。此前只有三值（`grounded`/`uncertain`/`no_evidence`），
+**区分不开「作者没报告」与「我们没读到」**。现为：
 
 | 状态 | 含义 | 谁来判定 |
 |---|---|---|
@@ -104,10 +106,14 @@ AGRA 提案 §11.5 要求统一六值。当前只有三值（`grounded`/`uncerta
 |---|---|---|
 | `grounded` | `present` | 有已验证引文 |
 | `uncertain` | `uncertain` | 直接对应 |
-| `no_evidence` + 覆盖度=fulltext | `not_reported` 或 `not_found` | **无法机械区分，待核** |
-| `no_evidence` + 覆盖度=abstract/metadata | `source_incomplete` | 材料不足 |
+| `no_evidence` + 覆盖度=fulltext | **迁为 `uncertain` + `needs_review`** | 旧值无法区分「作者未报告」与「未找到」，不猜（实现在 `migrate.migrate_field`） |
+| `no_evidence` + 覆盖度=abstract/metadata | **迁为 `uncertain` + `needs_review`** | 同上：旧记录本身没记是哪一种情况 |
 
-第三行是本迁移里唯一需要人工判断的一处，必须标出来。
+**实测修正**：原方案设想按覆盖度把 `no_evidence` 拆成 `not_reported` 或
+`not_found`。实现时发现做不到——旧记录存的是**一个词**，覆盖度是**另一个字段**，
+两者的组合不足以判定当初是哪一种缺失。所以旧值一律迁到 `uncertain` 并标
+`needs_review`，由界面提示人工确认。新记录则由 `field_status.absence_status()`
+按覆盖度当场判定：全文本才会说 `not_reported`。
 
 ## 6. 证据预算与公平性（已在运行）
 
@@ -117,7 +123,11 @@ AGRA 提案 §11.5 要求统一六值。当前只有三值（`grounded`/`uncerta
 
 ## 7. 待核
 
-- **`no_evidence` → `not_reported` / `not_found` 的机械判据未定。** 见 §5 表第三行。
+- ~~**`no_evidence` → `not_reported` / `not_found` 的机械判据未定。**~~ 已在实现中
+  结清：旧记录无法判定，一律迁 `uncertain` + `needs_review`（见 §5）。
+- **新记录里 `not_found` 与 `not_reported` 的实际区分率未实测。** 全文本覆盖且
+  规则未命中时，判定层一律给 `not_reported`；严格说那也可能是「规则没找到」。
+  这条要靠真实语料抽查才知道要不要再分一层。
 - **新增 source 类型的验证成本未实测。** `metadata` 与 `user_note` 的验证方式
-  写着「逐字比对」，但与现有 `_verify()` 的复用程度需实现时核定。
-- **`locator` 与现有 `page` 字段的冗余。** 本轮保留两者，实现时可能该合并。
+  写着「逐字比对」，但尚未实现，与现有 `_verify()` 的复用程度需实现时核定。
+- **`locator` 与现有 `page` 字段的冗余。** 尚未实现；实现时可能该合并。

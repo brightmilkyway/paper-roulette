@@ -1,13 +1,15 @@
 # 论证图谱数据结构（ArgumentGraph）
 
-状态：**设计初稿，未实施**
-日期：2026-12-08
+状态：**节点与归属模型已实施**（`paper_roulette/argument_graph.py`，2026-12-09）；
+**边的抽取未实施**（本轮只投影已验证的节点，不产出关系）
+日期：2026-12-08（2026-12-09 更新状态）
 相关：`docs/ADR-019.md`、`docs/schemas/document-profile-schema.md`、
 `docs/schemas/evidence-model.md`、`docs/schemas/cross-paper-relations.md`、
 `docs/compliance-remediation.md`
 
-本文定义一个论证图谱的表示。**当前代码里没有这个结构**，它不存在于
-`ledger.py` 或 `analysis.py`，是 schema v2 的新增设计。
+本文定义一个论证图谱的表示。**实施范围**：节点类型、`attribution`、
+`epistemic_status`、证据核验与降级已落地；**跨节点关系（边）尚未抽取**——
+见 §3。
 
 ---
 
@@ -73,7 +75,7 @@
 `concept` / `assumption` / `inference` / `claim`，没有经验性 `evidence` 节点。
 **没有某个类型不构成缺陷**，除非该 Profile 下它本应存在。
 
-## 3. 边
+## 3. 边（**未实施**）
 
 ```json
 {"from": "n_claim_001", "to": "n_evidence_004", "relation": "supports",
@@ -82,6 +84,17 @@
 
 关系词表与判断标准见 `cross-paper-relations.md` §1。跨论文边另有一个裁决状态，
 不是一个普通关系——同见该文 §2。
+
+**本轮没有抽取任何边。** 已实现的图只含节点，`edges` 恒为空列表，并在
+`warnings` 里明说这一点。理由：提出「这两个论断之间是支持还是反驳」需要一次
+独立的判断，而当前各阶段都还没做这个判断；从步骤的先后顺序推出一条关系，等于
+制造一个材料没有陈述的关系。
+
+代码里已就位的三件事，是为边准备的：
+
+- `edge()` 拒绝词表外的关系、拒绝指向图外节点的边、拒绝自环；
+- `not_comparable` 即使被传入也不是边（它是对一次比较的裁决，没有两个端点）；
+- `audit()` 在证据核验后丢弃失去端点的边。
 
 ### 两条硬约束
 
@@ -142,8 +155,14 @@
 | `ledger.fields` | **保留**。图谱节点可以从账本字段抽取，但两者不是一对一 |
 | `evidence-model` 的状态词表 | 图谱节点用同一套，六值 |
 
+**实施方式（2026-12-09）**：`argument_graph.from_sections()` 把已通过逐字核验的
+论断**投影**成节点，**不新增模型调用**。`attribution` 直接取自分析阶段自己的
+`kind` 判定：`kind=source` 且带引文才是 `author`，其余一律 `system_synthesis`。
+这样「AI 推断不得冒充作者」这条约束落在执行层，而不是靠提示词。
+
 **迁移原则**：图谱是**新增字段**。旧卡片没有它，读取层按「无图谱」处理，
-不能因此判定卡片有问题。见 `docs/schemas/migration-plan.md`。
+不能因此判定卡片有问题。`is_empty()` 为真时，界面要说「此记录写于图谱之前」，
+而不是「这篇论文没有论证」。见 `docs/schemas/migration-plan.md`。
 
 ## 7. 不做什么
 

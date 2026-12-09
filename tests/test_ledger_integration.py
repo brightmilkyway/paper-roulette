@@ -17,7 +17,7 @@ def ledger_card(**fields):
         'kind': 'empirical',
         'coverage': 'fulltext',
         'fields': {
-            name: {'value': value, 'status': 'grounded',
+            name: {'value': value, 'status': 'present',
                    'evidence': [{'key': 'AAAA0001', 'page': 4,
                                  'quote': f'verbatim sentence about {name}', 'source': 'pdf'}]}
             for name, value in fields.items()
@@ -42,20 +42,52 @@ def test_portrait_carries_the_quote_and_the_physical_page():
     assert '半结构化访谈' in portrait['o']
 
 
+def test_findings_and_argument_structure_are_separate_keys():
+    """The three-way conflation this replaced, asserted directly.
+
+    `findings`, `argument_structure` and interdisciplinary transfer all lived
+    in one key `m`, which the synthesis prompt described as transfer. A
+    dimension discovered from `m` could not say which of the three it came
+    from, and a paper's own argument structure is neither a finding about the
+    world nor a transfer to another discipline.
+    """
+    card = ledger_card(findings='发现：学生把助手当共同作者',
+                       argument_structure='论证：先立问题，再给框架，最后报告结果')
+    portrait = analysis._portrait_from_ledger(card)
+    assert 'm' not in portrait, 'the merged key must be gone'
+    assert '学生把助手当共同作者' in portrait['f']
+    assert '先立问题' in portrait['arg']
+    # The two must not leak into each other.
+    assert '先立问题' not in portrait['f']
+    assert '学生把助手当共同作者' not in portrait['arg']
+
+
 def test_portrait_leaves_absent_fields_empty():
     card = ledger_card(research_question='只有一个字段有证据')
     portrait = analysis._portrait_from_ledger(card)
     assert portrait['q']
-    assert portrait['c'] == '' and portrait['l'] == '' and portrait['m'] == ''
+    assert portrait['c'] == '' and portrait['l'] == ''
+    assert portrait['f'] == '' and portrait['arg'] == ''
 
 
-def test_no_evidence_fields_are_not_quoted():
-    """A field with status no_evidence must not appear in the portrait."""
+def test_a_migrated_no_evidence_field_is_not_quoted():
+    """A field the old vocabulary left ambiguous must not pass as a finding.
+
+    `no_evidence` migrates to `uncertain`, and the portrait only accepts
+    `present`. Checking for the literal old string instead would let a
+    migrated record through as if it were a verified finding.
+    """
     card = ledger_card(research_question='有证据的字段')
     card['ledger']['fields']['findings'] = {
         'value': '这条不该出现', 'status': 'no_evidence', 'evidence': []}
     portrait = analysis._portrait_from_ledger(card)
-    assert '这条不该出现' not in portrait['m']
+    assert '这条不该出现' not in portrait['f']
+
+    # And the same for a v2 record that simply has no quote behind it.
+    card['ledger']['fields']['findings'] = {
+        'value': '这条也不该出现', 'status': 'source_incomplete', 'evidence': []}
+    portrait = analysis._portrait_from_ledger(card)
+    assert '这条也不该出现' not in portrait['f']
 
 
 def test_cards_without_a_ledger_fall_back_to_the_digest():

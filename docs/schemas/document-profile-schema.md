@@ -1,15 +1,17 @@
 # 文档画像 schema v2（DocumentProfile）
 
-状态：**设计初稿，未实施**
-日期：2026-12-08
+状态：**三轴结构与多标签已实施**（`paper_roulette/document_profile.py`，2026-12-09）；
+**从正文自动判定三轴未实施**（当前只在迁移时从旧 `kind` 折叠出研究画像，并标
+`needs_review`）
+日期：2026-12-08（2026-12-09 更新状态）
 相关：`docs/ADR-019.md`、`docs/schemas/research-profiles.md`、
 `docs/schemas/argument-graph-schema.md`、`docs/schemas/evidence-model.md`、
 `docs/schemas/migration-plan.md`、`docs/compliance-remediation.md`
 
 本文定义 schema v2 的文档画像：三个独立分类轴加上 Profile 归属与覆盖度。
-**当前代码里没有这个结构**；现在的分类是单一互斥值
-`PAPER_KINDS = ('theoretical', 'empirical', 'method', 'review', 'unknown')`
-（`ledger.py:41`）。
+**当前分类仍是单一互斥值** `PAPER_KINDS = ('theoretical', 'empirical', 'method',
+'review', 'unknown')`（`ledger.py:41`）——它继续用于决定抽取哪套字段集，
+而画像作为新增结构挂在旁边。
 
 ---
 
@@ -125,10 +127,17 @@
 
 ## 7. 待核
 
-- **三个轴的取值表尚未在真实语料上校准。** 现在的取值是按学科经验列的，
-  可能在实际论文上出现「哪个都不像」的常见情况。需要用真实语料核，
-  并允许 `unknown`。
+- **三个轴还没有从正文自动判定。** 已实施的是数据结构、多标签归一、置信度与
+  弃权规则；判定本身尚未接进分析流程。当前 `build_ledger` 只做迁移式折叠：
+  从旧 `kind` 推出研究画像，三轴留空并标 `needs_review: true`（`migrated` 为真），
+  界面据此说「未做三轴判断」。
+- **取值表尚未在真实语料上校准。** 现在的取值是按学科经验列的，
+  可能在实际论文上出现「哪个都不像」的常见情况，需要用真实语料核。
 - **一个标签的 `evidence` 该指向什么未定。** 分类依据通常是一段话而不是一句引文，
   当前写作 `evidence: []` 并留空。
 - **轴的取值是否够用未验证。** 特别是 Evidence Regime 的
   `interview_observational` 与 `empirical` 在实际判定中可能难以分开。
+- **实测记录**：一个只靠标题+摘要的 `classify_paper` 可以返回 `unknown`，
+  于是迁移出来的画像既 `migrated: true` 又 `profiles: []`。这是诚实的结果
+  （旧类型判不出来就不编一个），但界面必须能说清「未判定」与「判过但不适用」
+  的差别，否则读起来像一个 bug。

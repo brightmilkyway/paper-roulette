@@ -11,6 +11,9 @@
 .ledger-value{font-size:13px;color:#2f4432;line-height:1.6}
 .ledger-row .evidence{grid-column:2;margin:4px 0 0}
 .ledger-row.empty .ledger-empty{font-size:12px;color:#a3ac9a;font-style:italic}
+/* A field whose absence the record could not resolve: it needs a person to
+   look, so it must not read as just another quiet empty row. */
+.ledger-row.empty .ledger-empty.review{color:#8a6d3f;font-style:normal}
 .ledger .coverage{margin:10px 14px 4px}
 
 /* Bridge Lab: manual cross-disciplinary hypotheses. */

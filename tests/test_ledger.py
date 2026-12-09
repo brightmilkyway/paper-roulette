@@ -145,7 +145,7 @@ def test_ledger_fills_fields_only_from_verifiable_quotes():
     assert ledger['paper_key'] == 'A'
     assert set(ledger['fields']) == set(FIELD_SPECS['empirical'])
 
-    grounded = [name for name, entry in ledger['fields'].items() if entry['status'] == 'grounded']
+    grounded = [name for name, entry in ledger['fields'].items() if entry['status'] == 'present']
     assert grounded, 'the fake evidence should light up at least one field'
     for name in grounded:
         entry = ledger['fields'][name]
@@ -161,7 +161,7 @@ def test_ledger_fills_every_empirical_field_from_the_fake_evidence():
     """The fake evidence was written to carry every empirical field."""
     ev = evidence(abstract=ABSTRACT)
     ledger = build_ledger(paper('How students negotiate AI feedback'), ev)
-    missing = [name for name, entry in ledger['fields'].items() if entry['status'] != 'grounded']
+    missing = [name for name, entry in ledger['fields'].items() if entry['status'] != 'present']
     assert missing == []
     assert ledger['filled'] == ledger['total'] == len(FIELD_SPECS['empirical'])
     assert ledger['coverage_ratio'] == 1.0
@@ -180,14 +180,44 @@ def test_ledger_pages_are_real_physical_pages_and_abstract_has_none():
 
 
 def test_ledger_leaves_unsupported_fields_empty():
+    """A field with no quote is empty, and says which kind of empty it is.
+
+    With full text and no match, the honest answer is `not_reported` — the
+    author did not write it. That is a different claim from `not_found` or
+    `source_incomplete`, and the point of the six-value vocabulary is that a
+    reader can tell them apart.
+    """
     ev = evidence(pages=(PAGE1,), abstract='')
     ledger = build_ledger(paper(), ev)
-    empty = [name for name, entry in ledger['fields'].items() if entry['status'] == 'no_evidence']
+    empty = [name for name, entry in ledger['fields'].items() if entry['status'] != 'present']
     assert empty, 'fields without evidence must stay empty'
     for name in empty:
         entry = ledger['fields'][name]
         assert entry['value'] == ''
         assert entry['evidence'] == []
+        assert entry['status'] == 'not_reported', name
+
+
+def test_the_status_distinguishes_not_reported_from_material_we_could_not_read():
+    """The whole point of the six-value vocabulary, asserted directly.
+
+    Full text with no match means the author did not report it. Abstract-only
+    material with no match means we could not tell — claiming the author
+    omitted something would be a claim the material cannot support.
+    """
+    full = build_ledger(paper(), evidence(pages=(PAGE1,), abstract=''))
+    abstract_only = build_ledger(paper(), {
+        'key': 'A', 'coverage': 'abstract', 'pages': [], 'abstract': ABSTRACT,
+        'total_pages': None, 'warnings': [], 'fingerprint': 'hash'})
+
+    def statuses(ledger):
+        return {entry['status'] for entry in ledger['fields'].values()}
+
+    assert 'source_incomplete' in statuses(abstract_only)
+    assert statuses(abstract_only) & {'not_reported'} == set(), \
+        'abstract-only material must never claim the author did not report something'
+    assert 'source_incomplete' not in statuses(full), \
+        'with full text, a missing field is a fact about the paper, not about the material'
 
 
 def test_ledger_coverage_ratio_is_correct():
@@ -195,7 +225,7 @@ def test_ledger_coverage_ratio_is_correct():
     ledger = build_ledger(paper(), ev)
     assert ledger['total'] == len(FIELD_SPECS[ledger['kind']])
     assert ledger['filled'] == sum(1 for entry in ledger['fields'].values()
-                                   if entry['status'] == 'grounded')
+                                   if entry['status'] == 'present')
     assert ledger['coverage_ratio'] == round(ledger['filled'] / ledger['total'], 4)
 
 
@@ -208,19 +238,19 @@ def test_ledger_on_abstract_only_is_honest_about_coverage():
     assert ledger['coverage_ratio'] < 0.5
     assert any('摘要' in w for w in ledger['warnings'])
     for entry in ledger['fields'].values():
-        if entry['status'] == 'grounded':
+        if entry['status'] == 'present':
             for item in entry['evidence']:
                 assert item['source'] == 'abstract'
                 assert item['page'] is None
 
 
-def test_ledger_on_metadata_only_marks_everything_no_evidence():
+def test_ledger_on_metadata_only_marks_everything_material_insufficient():
     ev = {'key': 'A', 'coverage': 'metadata', 'pages': [], 'abstract': '',
           'total_pages': None, 'warnings': [], 'fingerprint': 'hash'}
     ledger = build_ledger(paper(), ev)
     assert ledger['filled'] == 0
     assert ledger['coverage_ratio'] == 0.0
-    assert all(entry['status'] == 'no_evidence' for entry in ledger['fields'].values())
+    assert all(entry['status'] == 'source_incomplete' for entry in ledger['fields'].values())
     assert all(entry['value'] == '' for entry in ledger['fields'].values())
     assert any('元数据' in w for w in ledger['warnings'])
 
@@ -258,7 +288,7 @@ def test_ledger_uses_an_analyzer_only_after_verifying_its_quotes():
     ev = evidence(abstract=ABSTRACT)
     ledger = build_ledger(paper(), ev, analyzer=Fake())
     question = ledger['fields']['research_question']
-    assert question['status'] == 'grounded'
+    assert question['status'] == 'present'
     for item in question['evidence']:
         assert quote_is_real(item['quote'], item['source'], item['page'], ev)
 

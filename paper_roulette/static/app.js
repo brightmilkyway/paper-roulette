@@ -667,21 +667,59 @@ function coverageName(v){return ({fulltext:'全文',partial:'部分全文',abstr
 async function copyReport(reportId){const response=await fetch('/api/reports/'+reportId+'/markdown');const text=await response.text();try{await navigator.clipboard.writeText(text);notice('报告已复制到剪贴板。')}catch{notice('复制失败，请改用「下载 Markdown」。')}}
 const LEDGER_LABELS={research_question:'研究问题',theoretical_framework:'理论框架',core_constructs:'核心构念',argument_structure:'论证结构',assumptions:'隐含假设',limitations:'作者自陈局限',findings:'主要发现',unit_of_analysis:'分析单位',context:'研究情境',data:'数据',method:'方法',operationalization:'操作化',scope_and_inclusion:'范围与纳入标准',gaps:'研究缺口'};
 const LEDGER_KINDS={theoretical:'理论论文',empirical:'实证论文',method:'方法论文',review:'综述',unknown:'类型未判定'};
+// Why a field is empty, per status. These are different sentences because they
+// are different findings: 「作者未报告」 is a claim about the paper, the others
+// are claims about what was read. Saying 「无可用证据」 for all of them was the
+// conflation the six-value vocabulary exists to remove.
+const LEDGER_EMPTY={present:'',not_applicable:'这一项对该研究类型不适用，不算缺陷',not_reported:'已读全文，作者未报告这一项',not_found:'已读材料中没有找到这一项',source_incomplete:'材料不足以判断，不代表作者没有报告',uncertain:'存在歧义或资料不足'};
+// Old records used one word, no_evidence, for every case. Those are shown as
+// unresolved rather than given a sentence the record does not support.
+const LEDGER_LEGACY_EMPTY='旧记录未区分「作者未报告」与「未找到」，需人工确认';
+// The three axes and the profiles, in the same names the server module uses.
+// Kept here because the browser cannot import the Python vocabulary.
+const LEDGER_AXES={
+  document_genres:{research_article:'研究论文',review_article:'综述论文',essay:'论说文',book_chapter:'书籍章节',conference_paper:'会议论文',dissertation:'学位论文',research_report:'研究报告',method_resource_paper:'方法或资源论文'},
+  knowledge_operations:{empirical_testing:'实证检验',interpretation:'阐释',theory_construction:'理论建构',theory_synthesis:'理论综合',conceptual_analysis:'概念分析',normative_argument:'规范性论证',historical_explanation:'历史解释',method_development:'方法开发',evidence_synthesis:'证据综合',formal_derivation:'形式推导',speculative_reasoning:'思辨推理'},
+  evidence_regimes:{empirical:'经验材料',experimental:'实验',statistical:'统计',interview_observational:'访谈或观察',textual:'文本',archival:'档案',historical:'史料',conceptual:'概念',formal_mathematical:'形式或数学',computational:'计算',mixed:'混合'},
+};
+const LEDGER_PROFILES={empirical:'实证研究',qualitative_mixed:'定性与混合方法',theoretical_conceptual:'理论与概念研究',philosophical_normative:'哲学与规范研究',interpretive_humanities:'阐释与人文研究',historical_archival:'历史与档案研究',literature_review_synthesis:'综述与知识综合',methods_models_resources:'方法、模型与资源'};
+function emptyReason(field){
+  const status=field&&field.status;
+  if(status==='no_evidence')return LEDGER_LEGACY_EMPTY;
+  return LEDGER_EMPTY[status]||LEDGER_EMPTY.uncertain;
+}
 function ledgerView(ledger){
   if(!ledger||!ledger.fields||!Object.keys(ledger.fields).length)return '';
   const rows=Object.entries(ledger.fields).map(([name,field])=>{
     const label=LEDGER_LABELS[name]||name;
-    if(field.status==='no_evidence'||!field.value){
-      return `<div class="ledger-row empty"><span class="ledger-name">${esc(label)}</span><span class="ledger-empty">无可用证据</span></div>`;
+    if(!field.value||field.status==='no_evidence'||field.status==='not_reported'||field.status==='not_found'||field.status==='source_incomplete'||field.status==='not_applicable'){
+      const review=field.status==='no_evidence'||field.needs_review;
+      return `<div class="ledger-row empty"><span class="ledger-name">${esc(label)}</span><span class="ledger-empty${review?' review':''}">${esc(emptyReason(field))}</span></div>`;
     }
     const ev=(field.evidence||[])[0]||{};
     const trace=ev.quote?`<blockquote class="evidence">${esc(ev.quote)}${ev.page?`<small>PDF 物理页 ${esc(ev.page)}</small>`:`<small>摘要</small>`}</blockquote>`:'';
     return `<div class="ledger-row"><span class="ledger-name">${esc(label)}</span><span class="ledger-value">${esc(field.value)}</span>${trace}</div>`;
   }).join('');
   const ratio=Number.isFinite(ledger.coverage_ratio)?Math.round(ledger.coverage_ratio*100):0;
+  const profile=profileLine(ledger.document_profile);
   return `<details class="ledger"><summary>研究画像 · ${esc(LEDGER_KINDS[ledger.kind]||ledger.kind||'类型未判定')} · ${ledger.filled||0}/${ledger.total||0} 个字段有证据（${ratio}%）</summary>`+
-    `<p class="coverage">每个字段都附上它所在的原文与 PDF 物理页；没有证据的字段留空，不用常识补。</p>${rows}`+
+    `${profile}`+
+    `<p class="coverage">每个字段都附上它所在的原文与 PDF 物理页；没有证据的字段不猜，并说明是「作者未报告」还是「我们没读到」——两者不是一回事。</p>${rows}`+
     `${(ledger.warnings||[]).map(w=>`<p class="report-warning">${esc(w)}</p>`).join('')}</details>`;
+}
+// The three axes, when the record carries them. A migrated record has none and
+// says so: an empty axis there means "not judged", not "none of these".
+function profileLine(profile){
+  if(!profile)return '';
+  const parts=[];
+  for(const [axis,label] of [['document_genres','文本类型'],['knowledge_operations','知识活动'],['evidence_regimes','证据制度']]){
+    const names=(profile[axis]||[]).map(item=>LEDGER_AXES[axis]?.[item.label]||item.label);
+    parts.push(`${label}：${names.length?names.map(esc).join(' / '):'未判定'}`);
+  }
+  const profiles=(profile.research_profiles||[]).map(item=>LEDGER_PROFILES[item.profile]||item.profile);
+  if(profiles.length)parts.push(`研究画像：${esc(profiles.join(' / '))}`);
+  const note=profile.migrated?'（三轴为迁移所得，未做判断，需人工确认）':'';
+  return `<p class="coverage">${parts.join(' · ')}${note}</p>`;
 }
 async function attachReport(reportId){
   const plan=await api('/reports/'+reportId+'/attach');
