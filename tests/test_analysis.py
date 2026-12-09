@@ -144,10 +144,10 @@ def test_environment_overrides_and_requests(settings):
         assert request.headers['Authorization'] == 'Bearer override-secret'
         assert payload['model'] == 'test-model'
         assert payload['response_format'] == {'type': 'json_object'}
-        # The stage order: extract (6000), structure (3000), classify (2000),
+        # The stage order: extract (6000), structure (4000), classify (2000),
         # evaluate (3000), report (16000), then relations (2500) over the
         # nodes the report produced.
-        assert payload['max_tokens'] == {1: 6000, 2: 3000, 3: 2000, 4: 3000,
+        assert payload['max_tokens'] == {1: 6000, 2: 4000, 3: 2000, 4: 3000,
                                          5: 16000, 6: 2500}.get(len(calls), 16000)
         assert sum(len(m['content']) for m in payload['messages']) <= MAX_INPUT_CHARS
         return stage_handler(payload)

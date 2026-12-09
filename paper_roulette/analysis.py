@@ -104,6 +104,29 @@ CLASSIFY_TASK = (
     '所以**不要假装读过全文**，也不要因为没有实验数据而说理论论文「方法缺失」。'
     '\n③ 三轴不是互斥的，也不要求每轴都有取值。'
     '\n④ research_profiles 只给一个主画像；形式研究与思辨研究作为 modules 附加，不单独占主画像。'
+    # The opening is the primary evidence. It is stated first in the rules
+    # because when both inputs were given equal weight the answer was unstable:
+    # measured 2026-12-09, the same SEIR paper came out theoretical_conceptual
+    # on two of three attempts and methods_models_resources on the third.
+    '\n⑤ data.paper_opening 是论文自己的摘要与开头几页原文，**这是判断研究画像的主要依据**：'
+    '一篇论文是什么，作者会在开头说明。data.verified_extracts_and_inferences 只是逐页要点，'
+    '数学与工程论文的要点多为推导步骤；**一条推导步骤不是「方法论文」的证据**。'
+    '两者冲突时**以 paper_opening 为准**。'
+    # Measured: a paper whose operations were [method_development, interpretation]
+    # and whose regimes were [computational, textual] came back
+    # methods_models_resources, dropping the interpretive half it had just
+    # judged. Stating the rule was not enough — it has to name the decision.
+    '\n⑥ **研究画像必须与你在三轴上给出的判断一致，并按下面的顺序决定主画像**：'
+    '\n   (a) 先看研究对象：研究的是文学作品、影像作品或历史文本时，主画像属于'
+    '`interpretive_humanities` 或 `historical_archival`，**即使它使用了计算方法**。'
+    '计算方法记入 modules，不占主画像。'
+    '\n   (b) 再看方法是否为**主要贡献**：只有当论文的贡献是方法/模型本身、'
+    '并且用基准或对照比较来验证它时，主画像才是 `methods_models_resources`。'
+    '\n   (c) 判别句：问自己「如果把方法换成一个更简单的方法，这篇论文还剩什么？」'
+    '——还剩文学解释的是阐释研究；什么都不剩、只剩方法的是方法研究。'
+    '\n   已知反例（请避免）：一篇题目为「XX 主题建模用于计算细读：映射某诗体小说的叙事主题」'
+    '的论文，研究对象是文学作品、用主题建模辅助细读，主画像应为 `interpretive_humanities`，'
+    '把主题建模记入 modules，**不是** `methods_models_resources`。'
     '\n\n只返回 JSON：{"document_genres": [{"label": "…", "confidence": 0.9}], '
     '"knowledge_operations": [{"label": "…", "confidence": 0.8}], '
     '"evidence_regimes": [{"label": "…", "confidence": 0.85}], '
@@ -125,6 +148,39 @@ pdf 的 page 只能是提供的 PDF 物理页，从1开始；绝不推算印刷�
 不捏造方法、样本量、结果、关联文献观点。不能由摘要推断已阅读全文。
 每条 claim 格式 {"text":"简明论断","kind":"source或inference或uncertain","evidence":[]}。
 证据每条不超过240字符，每个论断最多2条证据，论断文字不超过700字符。'''
+
+
+def _opening_text(evidence: object, limit: int = 6000) -> str:
+    """The paper's own abstract and first pages, verbatim.
+
+    Used for the classification question, which is "what kind of paper is
+    this" — a question the paper answers about itself in its opening. The
+    extraction digest answers a different question (what does it argue, step by
+    step) and, for a derivation-heavy paper, its list of steps reads as method.
+
+    Returns an empty string when there is nothing to read; the caller falls
+    back to the digest rather than failing.
+    """
+    source = evidence if isinstance(evidence, dict) else {}
+    parts: list[str] = []
+    abstract = str(source.get('abstract') or '').strip()
+    if abstract:
+        parts.append('摘要：' + abstract[:2000])
+    pages = sorted((page for page in (source.get('pages') or [])
+                    if isinstance(page, dict)
+                    and isinstance(page.get('page'), int)
+                    and str(page.get('text') or '').strip()),
+                   key=lambda page: page['page'])
+    budget = limit - sum(len(part) for part in parts)
+    for page in pages[:4]:
+        text = _norm(str(page.get('text') or ''))[:1800]
+        if not text:
+            continue
+        if budget <= 0:
+            break
+        parts.append('第 %d 页：%s' % (page['page'], text[:budget]))
+        budget -= len(text)
+    return '\n\n'.join(parts)
 
 
 def _provisional_value(value: object, has_abstract: bool, limit: int = 200) -> str:
@@ -1105,16 +1161,29 @@ class Analyzer:
                 warnings.append('题录过长，结构还原没有可用的证据预算。')
             return []
         data['verified_extracts_and_inferences'] = condensed
-        try:
-            raw = self._call('paper:structure', data, STRUCTURE_TASK, requests,
-                             max_tokens=3000, reasoning='on')
-        except AnalysisError as exc:
-            # A structure that could not be worked out and a paper that has
-            # none look identical downstream, so say which happened.
-            if warnings is not None:
-                warnings.append('未能还原论文结构（%s），本次改按固定维度分析。'
-                                % str(exc)[:120])
-            return []
+        # Truncation gets one retry with a tighter ask, the way the extraction
+        # stage already handles it. Measured 2026-12-09: a formula-dense paper
+        # overflowed even 4000 tokens, and a single truncation used to fall
+        # straight back to the fixed dimensions — which is the template
+        # ADR-015 exists to remove, so the failure was permanent and silent.
+        tighter = (STRUCTURE_TASK.replace('返回 3 到 8 步', '返回 3 到 5 步')
+                   .replace('does 用一句话说明', 'does 用一句话说明（不超过 40 字，不要写公式）'))
+        for attempt, task in enumerate((STRUCTURE_TASK, tighter), 1):
+            try:
+                raw = self._call('paper:structure' if attempt == 1 else 'paper:structure:retry',
+                                 data, task, requests, max_tokens=4000, reasoning='on')
+                break
+            except AnalysisError as exc:
+                if getattr(exc, 'code', None) == 'truncated' and attempt == 1:
+                    if warnings is not None:
+                        warnings.append('结构还原首次输出达到长度上限，已用更紧凑的要求重试一次。')
+                    continue
+                # A structure that could not be worked out and a paper that has
+                # none look identical downstream, so say which happened.
+                if warnings is not None:
+                    warnings.append('未能还原论文结构（%s），本次改按固定维度分析。'
+                                    % str(exc)[:120])
+                return []
         if raw.get('is_structured') is False:
             return []
         allowed_pages = pages_in_notes(notes)
@@ -1174,16 +1243,35 @@ class Analyzer:
             probe = dict(data, verified_extracts_and_inferences=candidate)
             return len(_json(probe)) + len(CLASSIFY_TASK) + len(_SYSTEM) <= MAX_INPUT_CHARS - 200
 
-        # Same reasoning as the structure pass: placing a paper on an axis
-        # needs the shape of the whole paper, and a short budget spent on the
-        # introduction would classify it as whatever the introduction says.
+        # The paper's own opening, not the extraction digest.
+        #
+        # Measured 2026-12-09 on a real four-paper run: a SEIR epidemic-model
+        # paper came out as `methods_models_resources` on every attempt. The
+        # cause was the input, not the question. `condense_notes` reduces each
+        # page to one-line points, and for a mathematical paper those points
+        # are a list of derivations — "linearise the equations", "take the
+        # Laplace transform", "adiabatically eliminate the fast mode". A list
+        # of derivations reads as a methods paper however good the taxonomy
+        # is. Fed the paper's own abstract and opening instead, the same paper
+        # classifies as theoretical_conceptual, which is what it is.
+        #
+        # The opening is where a paper says what it is: the abstract, then the
+        # first pages. That is a small, honest window, and it is the right one
+        # for this question.
+        opening = _opening_text(evidence, limit=6000)
+        if opening:
+            data['paper_opening'] = opening
+        # The opening is the primary evidence; the digest is supplementary.
+        # Sending both made the answer unstable (measured: two of three
+        # attempts right) because the two could pull in opposite directions.
+        # Ranking them in the instruction fixes which one wins.
         condensed = condense_notes(notes)
         if not condensed:
             return fallback_for('摘录里没有可用于判断研究类型的论断。')
         if not fits(condensed):
             condensed = condense_notes(notes, per_claim=90)
         if not fits(condensed):
-            return fallback_for('题录过长，三轴分类没有可用的证据预算。')
+            condensed = []
         data['verified_extracts_and_inferences'] = condensed
 
         try:

@@ -341,7 +341,16 @@ EXTRA_TRIGGERS: dict[str, list[str]] = {
         r"\b(this (paper|study|article|chapter) (examines|investigates|explores|asks|addresses|considers|is concerned with))\b",
         r"\b(the (research )?question (of|addressed|examined|addressed by) (this|our|the))\b",
         r"\bwe (ask|examine|investigate|explore|consider) (whether|how|why|what|if)\b",
-        r'研究问题', r'本文探讨', r'本文考察',
+        # Measured 2026-12-09 on a real SEIR paper: none of the patterns above
+        # matched, so a paper whose second sentence is 「The aim is to provide
+        # simple analytical expressions」 recorded no research question at all,
+        # and the whole empirical/scientific field set came back empty. These
+        # are how physics and engineering papers actually state the question.
+        r"\bthe (aim|goal|objective|purpose) (of (this|the) (work|paper|study|article) )?(is|was)\b",
+        r"\b(our|this) (aim|goal|objective) (is|was) to\b",
+        r"\b(in this (work|paper|study|article)|here) we (present|propose|study|derive|develop|analyse|analyze|show|report)\b",
+        r"\bwe (present|propose|derive|develop|study|analyse|analyze|report) (a|an|the) [^.]{0,60}(solution|model|method|framework|approach|analysis|expression)\b",
+        r'研究问题', r'本文探讨', r'本文考察', r'本文研究', r'本文提出',
     ],
     'assumptions': [
         r"\b(we (assume|presuppose)|it is assumed that|taken for granted)\b",

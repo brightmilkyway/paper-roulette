@@ -118,6 +118,51 @@ PROFILES: dict[str, str] = {
     'methods_models_resources': '方法、模型与资源',
 }
 
+#: What each profile *is*, in the form that separates it from its neighbours.
+#:
+#: This exists because a bare label is not a definition. Measured on a real
+#: four-paper run (2026-12-09), all four papers — including a computational
+#: close reading and a compartmental epidemic model — were classified as
+#: ``methods_models_resources``. The model was seeing "method development" in
+#: the knowledge-operations axis, which every paper has somewhere, and reading
+#: it as "this paper is a methods paper". Without a statement of what the
+#: profile is for, a label like 方法、模型与资源 is a magnet.
+PROFILE_DEFINITIONS: dict[str, dict[str, str]] = {
+    'empirical': {
+        'is': '用数据检验关于世界的假设：实验、调查、观察、既有数据的测量分析。',
+        'not': '不是「用了方法」。实证研究的主要产出是经验发现，方法只是手段。',
+    },
+    'qualitative_mixed': {
+        'is': '以访谈、观察、个案等材料解释意义、过程与机制；或定性定量并用。',
+        'not': '不是「样本小」或「有编码」。关键在于是否解释意义与过程。',
+    },
+    'theoretical_conceptual': {
+        'is': '重建、区分或整合概念，提出框架、类型学或命题，不以检验经验假设为目的。',
+        'not': '不是「有理论背景」。几乎每篇论文都引用理论；这里指的是理论建构本身是主要工作。',
+    },
+    'philosophical_normative': {
+        'is': '用概念分析与逻辑论证推进哲学问题，或论证「应当如何」。',
+        'not': '不是「有规范性含义」。关键在于论证方式是否为哲学论证。',
+    },
+    'interpretive_humanities': {
+        'is': '以文本、影像、作品为对象，通过细读提出解释性判断。主要产出是解释，不是数据或方法。',
+        'not': '不是「分析了文本」。用统计方法处理文本属于实证或方法类；这里的核心是阐释。',
+    },
+    'historical_archival': {
+        'is': '以史料、档案重建过去的状况或解释其变化，含来源批判。',
+        'not': '不是「有历史背景」。关键在于史料本身是否是论证的主要依据。',
+    },
+    'literature_review_synthesis': {
+        'is': '以既有的一批研究为材料做汇总、比较、评价或综合。分析单位是研究，不是数据。',
+        'not': '不是「文献综述部分写得好」。几乎每篇论文都有文献综述；这里指的是综述本身即全文。',
+    },
+    'methods_models_resources': {
+        'is': '贡献落在工具层面：提出新方法、新模型、新系统、新数据集或新测量工具，并用基准或对照验证它。',
+        'not': '不是「用了方法」或「提到方法开发」。论文中出现方法不等于它是方法论文——'
+               '只有当方法本身是主要贡献、且验证方式是基准比较时才是。',
+    },
+}
+
 #: Composable modules. A module is not a profile: it adds fields to whichever
 #: profile is already loaded.
 MODULES: dict[str, str] = {
@@ -337,16 +382,23 @@ def prompt_lines() -> list[str]:
     """The vocabulary as prompt lines, axis by axis.
 
     Each axis is introduced by the question it answers, because that question
-    is how a person decides which axis a signal belongs to.
+    is how a person decides which axis a signal belongs to. The profiles carry
+    what they *are* and what they are *not*: a bare label lets the model treat
+    any paper that mentions a method as a methods paper, which is what happened
+    on the first real run.
     """
     lines: list[str] = []
     for axis in AXES:
         lines.append('%s（%s）：' % (AXIS_LABELS[axis], AXIS_QUESTIONS[axis]))
         lines.append('   ' + ' / '.join('%s = %s' % (key, gloss)
                                         for key, gloss in VOCABULARY[axis].items()))
-    lines.append('研究画像（可多选，可加模块）：')
-    lines.append('   ' + ' / '.join('%s = %s' % (key, gloss)
-                                    for key, gloss in PROFILES.items()))
+    lines.append('研究画像（主画像只选一个，可加模块）：')
+    for key, gloss in PROFILES.items():
+        definition = PROFILE_DEFINITIONS.get(key, {})
+        lines.append('   %s = %s' % (key, gloss))
+        if definition:
+            lines.append('      是什么：%s' % definition['is'])
+            lines.append('      不是什么：%s' % definition['not'])
     lines.append('   模块：' + ' / '.join('%s = %s' % (key, gloss)
                                           for key, gloss in MODULES.items()))
     return lines
