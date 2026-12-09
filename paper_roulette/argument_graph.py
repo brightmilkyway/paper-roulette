@@ -33,6 +33,8 @@ defect: see ``is_empty`` and the migration notes in docs/schemas/migration-plan.
 """
 from __future__ import annotations
 
+from .relations import RELATIONS as _RELATION_SPECS
+
 #: Node types. Not every paper has every type: a theory-building paper may have
 #: concepts, assumptions, inferences and claims and no empirical evidence node
 #: at all. A missing type is not a gap unless the profile says it should exist.
@@ -70,27 +72,16 @@ EPISTEMIC_STATUSES: dict[str, str] = {
     'not_reported': '作者未报告',
 }
 
-#: Relations between nodes. The criteria are in
-#: docs/schemas/cross-paper-relations.md §1; the ones listed here are the
-#: subset that can hold inside a single paper.
-RELATIONS: dict[str, str] = {
-    'supports': '支持',
-    'challenges': '挑战',
-    'rebuts': '反驳',
-    'qualifies': '限定',
-    'defines': '定义',
-    'interprets': '阐释',
-    'derives_from': '推导自',
-    'instantiates': '具体体现',
-    'responds_to': '回应',
-    'extends': '扩展',
-    'refines': '修正',
-    'reinterprets': '重新阐释',
-    'reframes': '重新界定',
-    'synthesizes': '综合',
-    'complements': '互补',
-    'analogizes': '类比迁移',
-}
+#: Relations between nodes. Owned by `relations`, which also carries the
+#: criterion for each; derived here rather than duplicated, so the two cannot
+#: drift. The intra-paper subset is the whole vocabulary: every relation can
+#: hold inside one paper as well as across two.
+RELATIONS: dict[str, str] = {key: spec['name'] for key, spec in _RELATION_SPECS.items()}
+
+#: The four that describe which layer of the other claim was changed. Kept
+#: here as well because the graph is where the "at most one per pair" rule is
+#: enforced.
+REVISION_RELATIONS: tuple[str, ...] = ('extends', 'refines', 'reinterprets', 'reframes')
 
 #: The strongest claim a node can carry without a verified quotation. Only an
 #: explicitly attributed statement by a named source may be called `source` in
@@ -328,6 +319,84 @@ def audit(graph: dict, *, verified: set | None = None,
     return result
 
 
+#: The relation task. Asked about the nodes that were projected from verified
+#: claims, so an edge can only ever join claims the reader can already check.
+#: The criteria come from `relations`, which owns that vocabulary.
+RELATION_TASK = (
+    '下面是一篇论文已抽出的论证节点（id 与内容）。判断它们之间**存在哪些关系**。\n'
+    '只返回 JSON：{"edges":[{"from":"节点 id","to":"节点 id","relation":"关系 key",'
+    '"why":"为什么这两条之间是这种关系","confidence":0到1的小数}]}\n'
+    '关系取值只有下列这些，不要自造；每一对节点至多一条边：\n'
+    + '\n'.join('   %s = %s：%s' % (key, spec['name'], spec['criterion'])
+                for key, spec in _RELATION_SPECS.items())
+    + '\n\n规则：'
+    '\n① **只报告材料确实支撑的关系**。两条论断只是前后出现、或同属一节，都不构成关系；'
+    '找不到关系就返回空列表。'
+    '\n② 方向不能省：一端是提出方，一端是被作用方。两端互相作用时写两条边。'
+    '\n③ `extends`/`refines`/`reinterprets`/`reframes` 描述「改动了对方的哪一层」，'
+    '同一对节点上至多成立其中一个。'
+    '\n④ `challenges` 与 `rebuts` 之别在强度：说不清强度时选 `challenges`。'
+    '\n⑤ 不要给节点之间编造关系来让图看起来更完整——一张只有两条边的图是合法的结果。'
+)
+
+
+def relation_prompt(nodes: object) -> list[dict]:
+    """The nodes as the model sees them: id, type and text, nothing else.
+
+    Attribution is deliberately left out. Asking a model to relate claims while
+    showing it which are "ours" and which are the author's invites it to relate
+    the attributions rather than the claims.
+    """
+    return [{'id': entry.get('id'), 'type': entry.get('type'),
+             'text': str(entry.get('text') or '')[:400]}
+            for entry in (nodes if isinstance(nodes, list) else [])
+            if isinstance(entry, dict) and entry.get('id')]
+
+
+def add_edges(graph: dict, raw_edges: object, *, warnings: list | None = None) -> dict:
+    """Add extracted relations to a graph, with every check applied.
+
+    Uses the same `edge` validation as a graph built from scratch, so an edge
+    to a node outside the graph, a self-reference, an unknown relation and the
+    pseudo-relation `not_comparable` are all refused here too.
+    """
+    if is_empty(graph):
+        return graph
+    node_ids = {entry.get('id') for entry in graph.get('nodes') or []}
+    kept: list[dict] = []
+    # At most one of the four "which layer did it change" relations per pair:
+    # they answer the same question, so two of them on one pair is a
+    # contradiction rather than more information.
+    revision_pairs: dict[tuple, str] = {}
+    for raw in raw_edges if isinstance(raw_edges, list) else []:
+        if not isinstance(raw, dict):
+            continue
+        name = str(raw.get('relation') or '').strip().lower()
+        start, end = str(raw.get('from') or ''), str(raw.get('to') or '')
+        if name in REVISION_RELATIONS:
+            previous = revision_pairs.get((start, end))
+            if previous and previous != name:
+                if warnings is not None:
+                    warnings.append('同一对节点上出现了两个互相排斥的改动层次（%s 与 %s），'
+                                    '只保留第一个。' % (previous, name))
+                continue
+            revision_pairs[(start, end)] = name
+        item = edge(start, end, name, attribution='system_synthesis',
+                    confidence=raw.get('confidence'),
+                    evidence=raw.get('evidence'), node_ids=node_ids,
+                    warnings=warnings)
+        if item and raw.get('why'):
+            item['why'] = str(raw['why'])[:400]
+        if item:
+            kept.append(item)
+    if not kept:
+        return graph
+    result = dict(graph)
+    result['edges'] = list(graph.get('edges') or []) + kept
+    result['relation_source'] = 'model_over_verified_nodes'
+    return result
+
+
 def to_public(graph: object) -> dict:
     """A display view: names rather than keys, and counts rather than lists."""
     if is_empty(graph):
@@ -347,7 +416,9 @@ def to_public(graph: object) -> dict:
                   for entry in graph.get('nodes') or []],
         'edges': [{'from': entry.get('from'), 'to': entry.get('to'),
                    'relation': entry.get('relation'),
-                   'relation_name': RELATIONS.get(entry.get('relation'), entry.get('relation'))}
+                   'relation_name': RELATIONS.get(entry.get('relation'), entry.get('relation')),
+                   'why': entry.get('why', ''),
+                   'confidence': entry.get('confidence')}
                   for entry in graph.get('edges') or []],
     }
 
@@ -429,8 +500,8 @@ def from_sections(sections: object, *, paper_key: object = '',
 
     warnings: list[str] = []
     if nodes:
-        warnings.append('论证关系（支持 / 反驳 / 限定等）本轮未抽取：'
-                        '节点取自已验证的论断，边需要单独一步判断，尚无。')
+        warnings.append('节点取自已验证的论断；论证关系由后续一步单独抽取，'
+                        '抽不到关系时边为空。')
     return {'schema_version': '2.0', 'paper_key': str(paper_key or ''),
             'nodes': nodes, 'edges': [], 'warnings': warnings,
             'source': 'projected_from_verified_claims'}

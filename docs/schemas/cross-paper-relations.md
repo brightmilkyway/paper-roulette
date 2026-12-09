@@ -1,7 +1,9 @@
 # 跨论文关系与分歧裁决
 
-状态：**设计初稿，未实施**
-日期：2026-12-08
+状态：**关系词表、裁决词表、分歧类型、片的边抽取已实施**（`paper_roulette/relations.py`、
+`argument_graph.add_edges()`，2026-12-09）；跨论文图（§1.5 的 `{paper_key}:{node_id}`
+独立存储）**未实施**——跨论文关系仍存在每条对照的 verdict 里
+日期：2026-12-08（2026-12-09 更新状态）
 来源：`docs/proposals/AGRA-architecture-upgrade-plan.md` §2.5、§9、§11.2、§16、§17
 相关：`docs/ADR-019.md`、`docs/schemas/argument-graph-schema.md`、`docs/schemas/research-profiles.md`、`docs/compliance-remediation.md`、`docs/proposals/AGRA-architecture-upgrade-plan.md`
 
@@ -112,7 +114,35 @@
 
 **待核**：`historiographical` 与 `interpretive` 只有在摘要级材料下会大量重叠。区分是否可靠需要一批真实史学论文实测，本轮没有。
 
-## 4. 裁决状态与类型必须分开【本方案新增】
+### 3.2 实施记录（2026-12-09）
+
+词表落在 `relations.py`：`RELATIONS`（16 个关系）、`DISAGREEMENT_TYPES`（7 类，
+各带定义与最近邻之别）、`VERDICTS`（6 个裁决）。
+
+**与本文原稿的两处口径差异**（以代码为准）：
+
+1. 本文第 4.1 节写 `complementary_findings`，代码里是 `complementary`。
+2. 本文原稿把 `not_comparable` 的原因（尺度不同 / 概念不同）当作两个裁决名。
+   实现时改成：裁决是 `not_comparable`，**原因**写在 `not_comparable_reason`
+   （`NOT_COMPARABLE_REASONS` 保留 `scale_mismatch` / `concept_mismatch` 两个键）。
+   理由是两个原因指向同一个裁决，当成两个裁决会让下游要处理两种「不可比」。
+
+**旧的五个裁决名保留在 `LEGACY_VERDICT_MAP` 里**，旧报告读得出来，且
+`check_pair` 在结果上标 `legacy: true`，界面据此说明这条来自旧记录。
+旧原因码经 `readable_reason()` 译成中文句子再进报告——这一步是被测试抓出来的：
+未翻译时报告里会出现 `concept_mismatch` 这样的 token，正是旧词表漏进报告的方式。
+
+**单篇内的边已实施**：`argument_graph.add_edges()` 在一次独立模型调用
+（stage 名 `paper:relate`）之后落地，节点取自已验证的论断。四项拒绝在 `edge()` 里
+统一执行：指向图外节点、自环、词表外的关系、以及 `not_comparable`（它不是边）。
+另加一条：`extends`/`refines`/`reinterprets`/`reframes` 描述「改了对方的哪一层」，
+同一对节点上至多成立一个，第二个被拒并记 warning。
+
+**跨论文图仍未实施**：§1.5 说的 `{paper_key}:{node_id}` 独立图没有建，
+跨论文关系目前只存在每条对照的 verdict 里。将来要单独建图时须记住 §1.5 的另一条：
+单篇节点 id 不跨运行稳定，边必须自带两端的 text 与 evidence 副本。
+
+## 4. 裁决状态与类型必须分开【已实施】
 
 ### 4.1 六个裁决状态
 

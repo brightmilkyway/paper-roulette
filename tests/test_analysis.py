@@ -67,6 +67,10 @@ def stage_handler(payload):
         return response(structure())
     if '互相独立' in messages:
         return response(classification())
+    if '不要给总分' in messages:
+        return response(evaluation())
+    if '存在哪些关系' in messages:
+        return response({'edges': []})
     return response(report(headings=tuple(name for name, _ in MOCK_STEPS) + (CHECK_SECTION,)))
 
 
@@ -81,6 +85,13 @@ def classification():
             'knowledge_operations': [{'label': 'empirical_testing', 'confidence': 0.8}],
             'evidence_regimes': [{'label': 'statistical', 'confidence': 0.7}],
             'research_profiles': [{'profile': 'empirical', 'confidence': 0.85}]}
+
+
+def evaluation():
+    """An evaluation answer covering the empirical dimensions."""
+    return {'dimensions': [
+        {'key': key, 'verdict': 'partial', 'reason': '演示性判断。', 'evidence': []}
+        for key in ('design_quality', 'measurement_validity', 'robustness', 'bias_risk')]}
 
 
 def response(data, *, finish='stop', usage=None):
@@ -133,7 +144,11 @@ def test_environment_overrides_and_requests(settings):
         assert request.headers['Authorization'] == 'Bearer override-secret'
         assert payload['model'] == 'test-model'
         assert payload['response_format'] == {'type': 'json_object'}
-        assert payload['max_tokens'] == {1: 6000, 2: 3000, 3: 2000}.get(len(calls), 16000)
+        # The stage order: extract (6000), structure (3000), classify (2000),
+        # evaluate (3000), report (16000), then relations (2500) over the
+        # nodes the report produced.
+        assert payload['max_tokens'] == {1: 6000, 2: 3000, 3: 2000, 4: 3000,
+                                         5: 16000, 6: 2500}.get(len(calls), 16000)
         assert sum(len(m['content']) for m in payload['messages']) <= MAX_INPUT_CHARS
         return stage_handler(payload)
 
@@ -141,9 +156,9 @@ def test_environment_overrides_and_requests(settings):
                             'PAPER_ROULETTE_AI_MODEL': 'test-model', 'PAPER_ROULETTE_AI_API_KEY': 'override-secret'})
     result = ai.analyze(paper(), evidence(), 'What changes?', related=[{'key': 'B', 'title': 'Related',
                                                                  'abstract': 'Secret related fulltext view'}])
-    # Four stages: the page-anchored extraction, the structure pass, the
-    # three-axis classification, and the final report.
-    assert len(calls) == 4
+    # Six stages: extraction, structure, classification, evaluation, relations,
+    # and the report itself.
+    assert len(calls) == 6
     # The headings now come from the paper's own reconstructed structure.
     assert [s['heading'] for s in result['sections']] == [
         '提出研究问题', '报告发现', '与既有工作对照', CHECK_SECTION]
@@ -153,9 +168,9 @@ def test_environment_overrides_and_requests(settings):
     assert ref['page'] == 1 and ref['verified'] is True
     assert 'label' not in ref
     assert 'Secret related fulltext view' not in json.dumps(calls)
-    assert result['usage']['prompt_tokens'] == 40
-    assert result['usage']['prompt_tokens_details']['cached_tokens'] == 8
-    assert len(result['audit']['requests']) == 4
+    assert result['usage']['prompt_tokens'] == 60
+    assert result['usage']['prompt_tokens_details']['cached_tokens'] == 12
+    assert len(result['audit']['requests']) == 6
     assert 'override-secret' not in json.dumps(result)
     assert any('物理页' in w for w in result['warnings'])
 
@@ -296,8 +311,8 @@ def test_transient_status_retries_once_then_succeeds(settings, monkeypatch):
         return stage_handler(json.loads(request.content))
 
     result = analyzer(handler).analyze(paper(), evidence())
-    # Four stages, plus the one retry after the 503.
-    assert len(calls) == 5
+    # Six stages, plus the one retry after the 503.
+    assert len(calls) == 7
     assert result['audit']['requests'][0]['http_status'] == 503
 
 
@@ -376,7 +391,14 @@ def dim_response(refs):
 
 
 def triage_response():
-    return {'verdicts': [{'ref': 'dim1#1', 'type': 'scale_mismatch',
+    """The new verdict vocabulary: a verdict, and a reason for not-comparable.
+
+    The old answer used a single `type` field carrying `scale_mismatch`. That
+    word said *why* the pair could not be compared; the verdict is now
+    `not_comparable` and the why travels separately.
+    """
+    return {'verdicts': [{'ref': 'dim1#1', 'verdict': 'not_comparable',
+                          'not_comparable_reason': '测量对象不同',
                           'why': '测量对象不同', 'strength': 7, 'needs': '无'}]}
 
 
@@ -433,9 +455,12 @@ def test_synthesis_reports_conflicts_separately_from_incomparables(settings):
     assert '不可比（尺度/对象/概念）' in headings
     assert '综合论证' in headings
     assert '证据缺口与待解问题' in headings
-    assert result['conflicts']['scale_mismatch']
-    # It was triaged as a scale mismatch, so it must not be reported as a conflict.
-    assert result['conflicts']['real_conflict'] == []
+    assert result['conflicts']['not_comparable']
+    # It was judged not comparable, so it must not be reported as a conflict.
+    assert result['conflicts']['genuine_disagreement'] == []
+    # The reason travels with the verdict rather than replacing it.
+    assert result['conflicts']['not_comparable'][0]['reason'] == '测量对象不同'
+    assert result['conflicts']['not_comparable'][0]['resolved'] is True
 
 
 def test_synthesis_drops_single_paper_contrasts(settings):
@@ -458,9 +483,14 @@ def test_synthesis_drops_single_paper_contrasts(settings):
             return response({'verdicts': []})
         return response(schema_response())
     result = analyzer(handler).synthesize(cards)
-    conf_texts = [c['text'] for c in result['conflicts']['insufficient_evidence']]
+    # No verdict was reached for these contrasts, so they are `undetermined` —
+    # not `insufficient_evidence`. The material was there; the adjudication
+    # simply did not happen, and those are different statements.
+    conf_texts = [c['text'] for c in result['conflicts']['undetermined']]
     assert '只有 A 这么做。' not in conf_texts
     assert any('A 与 B 不同。' in t for t in conf_texts)
+    assert result['conflicts']['insufficient_evidence'] == []
+    assert all(row['resolved'] is False for row in result['conflicts']['undetermined'])
     assert any('只涉及单篇论文' in w for w in result['warnings'])
 
 
@@ -645,8 +675,9 @@ def test_default_client_ignores_malformed_inherited_proxy(settings, monkeypatch)
     monkeypatch.setattr('paper_roulette.analysis.httpx.Client', factory)
     result = Analyzer(environ={}).analyze(paper(), evidence())
     assert result['kind'] == 'paper'
-    # Four stages now: extraction, structure, classification, final.
-    assert len(calls) == 4
+    # Six stages now: extraction, structure, classification, evaluation,
+    # relations, final.
+    assert len(calls) == 6
     assert all(o['trust_env'] is False and o['proxy'] is None for o in options)
 
 
