@@ -1,8 +1,8 @@
 # 研究 Profile（Research Profiles）
 
-状态：**Profile 的字段集与不适用字段已实施**（`paper_roulette/profile_fields.py`、
-`profile_triggers.py`，2026-12-09）；**评价维度未实施**（Profile 目前只决定抽取
-哪些字段，还没有影响评价）
+状态：**Profile 的字段集、不适用字段与评价维度均已实施**
+（`paper_roulette/profile_fields.py`、`profile_triggers.py`、`profile_evaluation.py`，
+2026-12-09）
 日期：2026-12-08（2026-12-09 更新实施状态）
 
 本文定义八个核心 Profile、两个可组合模块，以及每个 Profile 的分析字段、评价维度与不适用字段。
@@ -372,8 +372,10 @@ Profile 字段清单的代码形态，八个 Profile 共 75 个字段，每个�
 （`analysis_method` 复用 `method`），全新的另写。`uncovered()` 返回空集表示没有
 「定义了但抽不出来」的字段——一条测试钉住这一点，因为这个缺口是静默的。
 
-**仍未实施**：评价维度、思辨模块的 `counterfactual_reasoning` 等字段只声明未实现、
+**仍未实施**：思辨模块的 `counterfactual_reasoning` 等字段只声明未实现、
 `epistemic_status` 在思辨主张上的强制处理（第 5 节 M2 的硬要求）。
+**评价维度已实施**（2026-12-09，`profile_evaluation.py`）：每个 Profile 的判据、
+不许总分、评价工具的适用条件与 `not_applicable` 记录，见下节。
 
 ---
 

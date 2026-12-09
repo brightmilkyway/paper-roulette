@@ -1,11 +1,16 @@
 # Profile 路由规范（Profile Routing Spec）
 
-状态：**设计初稿，未实施**
-日期：2026-12-08
+状态：**路由已实施**（`analysis.py` 的 `classify()` + `ledger.field_names_for()`，
+2026-12-09）——三轴判定、Profile 归属、按 Profile 选字段集、不适用字段的登记都已落地；
+本文的置信度与弃权策略、材料太薄时的处置也按此实现。
+**仍未实施**：第 6 节多标签规则里只落了「一个主 Profile + 模块」，
+同时带两个主 Profile 的情形未做。
+日期：2026-12-08（2026-12-09 更新状态）
 
-本文定义系统如何为一篇论文选择 Profile。**当前代码里没有这个流程。** 现状是
-`ledger.py` 的 `classify_paper()` 返回一个互斥值，输入是题录、摘要与证据首页，无置信度、
-无多标签、无弃权理由。本文描述的是要建的东西，不是已建的东西。
+本文定义系统如何为一篇论文选择 Profile。**实施落点**：`analysis.classify()` 独立一次
+模型调用（stage 名 `paper:classify`），输出经 `document_profile.from_answer()` 归一；
+`ledger.classify_paper()` 的互斥值保留下来，用于四类旧记录回落到哪个 Profile，
+以及无 Profile 时的字段集兜底。
 
 ---
 

@@ -2,7 +2,8 @@
 
 状态：**三轴结构与多标签已实施**（`paper_roulette/document_profile.py`，2026-12-09）；
 **三轴的正文自动判定已实施**（`analysis.py` 的 `classify()`，独立一次模型调用，
-2026-12-09）；八 Profile 的字段集与评价维度**未实施**（见 `research-profiles.md`）
+2026-12-09）；**八 Profile 的字段集分流已实施**（`profile_fields.py`），
+**评价维度已实施**（`profile_evaluation.py`，`analysis.py` 的 `evaluate()`）
 日期：2026-12-08（2026-12-09 更新状态）
 相关：`docs/ADR-019.md`、`docs/schemas/research-profiles.md`、
 `docs/schemas/argument-graph-schema.md`、`docs/schemas/evidence-model.md`、

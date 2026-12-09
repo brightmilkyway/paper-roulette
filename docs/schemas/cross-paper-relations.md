@@ -303,9 +303,10 @@ CONFLICT_LABEL = {
 | 方向相反 | 模型判定，报告并排给出引文 | 两条来自不同 key 的引文 | 缺引文时不得判 `genuine_disagreement` |
 | 关系类型（§1.1） | 模型 | 两端节点及其证据 | 无证据的边丢弃 |
 
-关系抽取的位置：放在 S2 之后、S3 之前（提案 §16 的 S2 Argument Relation Extraction），输入是已对齐的节点对，不在自由文本上抽取。
-
-**待核**：图谱尚未实施（`argument-graph-schema.md` 首段），因此关系抽取依赖图谱先落地，本条无法先行实现。
+关系抽取的位置：**单篇层面已实施**（`argument_graph.add_edges()`，stage 名
+`paper:relate`），输入是已投影出的节点对，不在自由文本上抽取。
+**提案 §16 所说的跨论文关系抽取（S2 Argument Relation Extraction）未实施**：
+本轮落地的是篇内边，跨论文关系仍只存在每条对照的 verdict 里。
 
 ## 8. 待核
 

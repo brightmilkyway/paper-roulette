@@ -1,15 +1,13 @@
 # 论证图谱数据结构（ArgumentGraph）
 
-状态：**节点与归属模型已实施**（`paper_roulette/argument_graph.py`，2026-12-09）；
-**边的抽取未实施**（本轮只投影已验证的节点，不产出关系）
+状态：**节点、归属模型与边抽取均已实施**（`paper_roulette/argument_graph.py`，
+2026-12-09）。边由一次独立调用（stage 名 `paper:relate`）在已存在的节点上抽取
 日期：2026-12-08（2026-12-09 更新状态）
 相关：`docs/ADR-019.md`、`docs/schemas/document-profile-schema.md`、
 `docs/schemas/evidence-model.md`、`docs/schemas/cross-paper-relations.md`、
 `docs/compliance-remediation.md`
 
-本文定义一个论证图谱的表示。**实施范围**：节点类型、`attribution`、
-`epistemic_status`、证据核验与降级已落地；**跨节点关系（边）尚未抽取**——
-见 §3。
+本文定义一个论证图谱的表示。
 
 ---
 
@@ -75,7 +73,7 @@
 `concept` / `assumption` / `inference` / `claim`，没有经验性 `evidence` 节点。
 **没有某个类型不构成缺陷**，除非该 Profile 下它本应存在。
 
-## 3. 边（**未实施**）
+## 3. 边（**已实施**）
 
 ```json
 {"from": "n_claim_001", "to": "n_evidence_004", "relation": "supports",
@@ -85,16 +83,22 @@
 关系词表与判断标准见 `cross-paper-relations.md` §1。跨论文边另有一个裁决状态，
 不是一个普通关系——同见该文 §2。
 
-**本轮没有抽取任何边。** 已实现的图只含节点，`edges` 恒为空列表，并在
-`warnings` 里明说这一点。理由：提出「这两个论断之间是支持还是反驳」需要一次
-独立的判断，而当前各阶段都还没做这个判断；从步骤的先后顺序推出一条关系，等于
-制造一个材料没有陈述的关系。
+**实现方式**：`argument_graph.add_edges()` 在一次独立模型调用
+（stage 名 `paper:relate`）之后落地，节点取自已通过逐字核验的论断。
+四个拒绝在 `edge()` 里统一执行：
 
-代码里已就位的三件事，是为边准备的：
+- 指向**图外**节点的边；
+- 自环；
+- 词表外的关系；
+- `not_comparable`——它不是边（它是对一次比较的裁决，没有两个端点）。
 
-- `edge()` 拒绝词表外的关系、拒绝指向图外节点的边、拒绝自环；
-- `not_comparable` 即使被传入也不是边（它是对一次比较的裁决，没有两个端点）；
-- `audit()` 在证据核验后丢弃失去端点的边。
+再加一条 `add_edges()` 自己的规则：`extends` / `refines` / `reinterprets` /
+`reframes` 都在回答「改动了对方的哪一层」，所以**同一对节点上至多成立一个**，
+第二个被拒并记 warning。
+
+**边是工具的判断**：每条边的 `attribution` 记为 `system_synthesis`，因为它由
+工具提出而非作者陈述。**抽不到边是合法结果**：一篇论断之间确实没有可报告关系的
+论文会得到空边集，`warnings` 里说明这一点，而不是看起来像抽取失败。
 
 ### 两条硬约束
 
