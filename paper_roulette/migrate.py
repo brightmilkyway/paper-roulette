@@ -199,6 +199,86 @@ def migrate_card(card: object, *, evidence: object = None) -> dict:
     return result
 
 
+def migrate_report(stored: object) -> dict:
+    """A whole stored report in v2 shape, whichever version it was written as.
+
+    Handles both shapes a report can have: a single-paper card, and a batch
+    report carrying a `cards` list. The batch's cards are migrated too, because
+    the frontend renders each of them under a disclosure and would otherwise
+    show old vocabulary inside a new report.
+
+    A batch report predates comparability analysis and the new verdict
+    vocabulary, and it says so rather than looking like a report that ran and
+    found nothing.
+    """
+    if not isinstance(stored, dict):
+        return {}
+    result = dict(stored)
+    kind = str(result.get('kind') or '')
+    legacy = is_v1(stored)
+    # Set on every path, including the batch and screening branches: a caller
+    # that cannot tell whether a record was migrated cannot tell whether an
+    # empty field means "not judged" or "judged and found empty".
+    result['migrated'] = legacy
+
+    if isinstance(result.get('cards'), list):
+        result['cards'] = [migrate_card(card) for card in result['cards']
+                           if isinstance(card, dict)]
+
+    if kind == 'batch':
+        if not isinstance(result.get('comparability'), dict):
+            result['comparability'] = {
+                'comparable': True, 'basis': '', 'pairs': [], 'not_comparable': [],
+                'note': '这份报告写于可比性分析之前，未做该判断；'
+                        '按全部可比处理，但不代表当时的工具检查过可比性。',
+                'judged': False}
+        # The old five verdict names are read through the mapping in
+        # `relations`, so an old report's conflicts still say what they meant.
+        conflicts = result.get('conflicts')
+        if isinstance(conflicts, dict):
+            from . import relations
+            migrated: dict[str, list] = {}
+            for name, rows in conflicts.items():
+                target = relations.verdict(name)
+                bucket = migrated.setdefault(target, [])
+                for row in rows if isinstance(rows, list) else []:
+                    if not isinstance(row, dict):
+                        continue
+                    entry = dict(row)
+                    if relations.is_legacy(name):
+                        entry['legacy'] = True
+                        entry.setdefault('reason', relations.not_comparable_reason(name))
+                    bucket.append(entry)
+            result['conflicts'] = migrated
+            if any(relations.is_legacy(name) for name in conflicts):
+                result.setdefault('warnings', [])
+                if isinstance(result['warnings'], list):
+                    result['warnings'] = list(result['warnings'])
+                    result['warnings'].append(
+                        '这份报告的分歧分类写于裁决词表更新之前，已按新词表读取；'
+                        '「尺度/概念不同」现分别记入不可比的原因。')
+
+    elif kind == 'screen':
+        # A screening result from before the §15 fields existed has none of
+        # them. They are reported as unjudged rather than absent, so the
+        # interface can say the fields were not assessed.
+        picks = result.get('picks')
+        if isinstance(picks, list):
+            for pick in picks:
+                if not isinstance(pick, dict):
+                    continue
+                for field in ('likely_research_profile', 'knowledge_contribution',
+                              'argumentative_approach', 'research_relevance'):
+                    pick.setdefault(field, '未评估（该报告写于此字段之前）')
+                pick.setdefault('provisional', True)
+                pick.setdefault('judgement_basis', 'title_and_abstract')
+
+    else:
+        result = migrate_card(result)
+    result['reading_note'] = reading_note(stored)
+    return result
+
+
 def reading_note(record: object) -> str:
     """One sentence for the reader about what a migrated record does not say.
 

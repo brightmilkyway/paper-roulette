@@ -34,6 +34,7 @@ from .zotero import ZoteroGateway, IntegrationError
 from .analysis import Analyzer, AnalysisError
 from . import document_profile
 from . import field_status
+from . import migrate
 from . import profile_fields
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -2017,10 +2018,15 @@ def create_app(gateway=None, analyzer=None, store=None):
 
     @app.get('/api/reports/{report_id}')
     def report(report_id: str):
-        result = s.reports(report_id)
-        if not result:
+        stored = s.reports(report_id)
+        if not stored:
             raise HTTPException(404, '报告不存在。')
-        return result
+        # Read through the compatibility layer rather than rewriting stored
+        # records: a report written last week stays exactly as it was written,
+        # and this supplies what v2 adds. A card that predates the graph gets an
+        # empty graph that says it predates the graph, which is a different
+        # statement from "this paper has no argument".
+        return migrate.migrate_report(stored)
 
     @app.get('/api/reports/{report_id}/markdown', response_class=PlainTextResponse)
     def download(report_id: str):

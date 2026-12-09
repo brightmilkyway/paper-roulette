@@ -171,3 +171,108 @@ def test_migrating_junk_does_not_raise():
         assert m.migrate_card(value)['schema_version'] == '2.0'
         assert m.migrate_ledger(value)['fields'] == {}
         assert m.migrate_steps(value) == []
+
+
+# --- whole reports ----------------------------------------------------------
+
+def test_a_single_paper_report_is_migrated_as_a_card():
+    stored = {'kind': 'paper', 'title': 'T', 'source_keys': ['A'], 'sections': [],
+              'ledger': {'paper_key': 'A', 'kind': 'empirical',
+                         'fields': {'method': {'value': '', 'status': 'no_evidence',
+                                               'evidence': []}}, 'warnings': []}}
+    result = m.migrate_report(stored)
+    assert result['schema_version'] == '2.0'
+    assert result['ledger']['fields']['method']['status'] == 'uncertain'
+    assert result['ledger']['fields']['method']['needs_review'] is True
+
+
+def test_a_report_from_before_the_graph_says_it_has_none():
+    result = m.migrate_report({'kind': 'paper', 'title': 'T', 'sections': []})
+    assert result['argument_graph']['present'] is False
+    assert any('不代表论文没有论证' in w for w in result['argument_graph']['warnings'])
+
+
+def test_an_old_batch_report_is_not_treated_as_having_judged_comparability():
+    """It ran before the stage existed; saying otherwise would be a lie."""
+    result = m.migrate_report({'kind': 'batch', 'sections': [], 'cards': [],
+                               'conflicts': {}})
+    assert result['comparability']['judged'] is False
+    assert '未做该判断' in result['comparability']['note']
+
+
+def test_the_old_disagreement_labels_are_read_through_the_mapping():
+    stored = {'kind': 'batch', 'sections': [], 'cards': [], 'conflicts': {
+        'real_conflict': [{'text': 'x', 'pairs': [['A', 'B']]}],
+        'scale_mismatch': [{'text': 'y', 'pairs': [['A', 'B']]}],
+        'complementary': [{'text': 'z', 'pairs': [['A', 'B']]}]}}
+    result = m.migrate_report(stored)
+    assert len(result['conflicts']['genuine_disagreement']) == 1
+    assert len(result['conflicts']['not_comparable']) == 1
+    assert len(result['conflicts']['complementary']) == 1
+    # The old labels are gone as keys: nothing downstream handles them.
+    assert 'real_conflict' not in result['conflicts']
+    assert 'scale_mismatch' not in result['conflicts']
+
+
+def test_a_migrated_contrast_is_marked_and_keeps_its_reason():
+    stored = {'kind': 'batch', 'sections': [], 'cards': [],
+              'conflicts': {'concept_mismatch': [{'text': 'y', 'pairs': [['A', 'B']]}]}}
+    row = m.migrate_report(stored)['conflicts']['not_comparable'][0]
+    assert row['legacy'] is True
+    # The reason survives as prose, not as the old code.
+    assert row['reason'] and row['reason'] != 'concept_mismatch'
+
+
+def test_a_migrated_batch_report_says_the_labels_changed():
+    stored = {'kind': 'batch', 'sections': [], 'cards': [],
+              'conflicts': {'real_conflict': []}}
+    result = m.migrate_report(stored)
+    assert any('裁决词表' in w for w in result['warnings'])
+
+
+def test_a_current_batch_report_is_reported_as_migrated():
+    """A report without a version is v1 by definition."""
+    assert m.is_v1({'kind': 'batch'})
+    assert m.migrate_report({'kind': 'batch', 'sections': [], 'comparability': {},
+                             'cards': []})['migrated'] is True
+
+
+def test_the_batch_cards_are_migrated_too():
+    """The frontend renders each card, so old vocabulary inside one would show."""
+    stored = {'kind': 'batch', 'sections': [], 'comparability': {}, 'conflicts': {},
+              'cards': [{'kind': 'paper', 'sections': [],
+                         'ledger': {'fields': {'method': {'value': '',
+                                                          'status': 'no_evidence',
+                                                          'evidence': []}}}}]}
+    result = m.migrate_report(stored)
+    assert result['cards'][0]['schema_version'] == '2.0'
+    assert result['cards'][0]['ledger']['fields']['method']['status'] == 'uncertain'
+
+
+def test_an_old_screening_report_marks_the_new_fields_unassessed():
+    stored = {'kind': 'screen', 'picks': [{'external_id': 'j1', 'rank': 1}],
+              'warnings': []}
+    pick = m.migrate_report(stored)['picks'][0]
+    for field in ('likely_research_profile', 'knowledge_contribution',
+                  'argumentative_approach', 'research_relevance'):
+        assert '未评估' in pick[field], field
+    assert pick['provisional'] is True
+
+
+def test_a_screening_report_keeps_fields_it_already_has():
+    stored = {'kind': 'screen', 'picks': [{'external_id': 'j1',
+                                           'likely_research_profile': '实证研究'}],
+              'warnings': []}
+    pick = m.migrate_report(stored)['picks'][0]
+    assert pick['likely_research_profile'] == '实证研究'
+
+
+def test_migrating_report_junk_does_not_raise():
+    for value in (None, [], 'text', 42):
+        assert m.migrate_report(value) == {}
+
+
+def test_the_report_carries_a_reading_note_when_it_is_old():
+    assert m.migrate_report({'kind': 'paper', 'sections': []})['reading_note']
+    assert m.migrate_report({'kind': 'paper', 'sections': [],
+                             'schema_version': '2.0'})['reading_note'] == ''
