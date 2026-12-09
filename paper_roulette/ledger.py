@@ -36,6 +36,8 @@ import re
 
 from . import document_profile
 from . import field_status
+from . import profile_fields
+from . import profile_triggers
 
 # ---------------------------------------------------------------------------
 # Field vocabulary
@@ -96,6 +98,19 @@ _FIELD_FRAMES: dict[str, str] = {
     'scope_and_inclusion': '范围与纳入标准（原文直引）：',
     'gaps': '研究缺口（原文直引）：',
 }
+
+
+def _frame_for(field: str) -> str:
+    """The Chinese lead-in for a field's value.
+
+    Falls back to the profile field's label rather than to the field name: a
+    profile field with no hand-written frame would otherwise prefix the reader
+    with `hypotheses` in English, which is worse than either. The label already
+    names the question, so it is the right fallback.
+    """
+    if field in _FIELD_FRAMES:
+        return _FIELD_FRAMES[field]
+    return profile_fields.label(field) + '（原文直引）：'
 
 #: Trigger patterns per field. A sentence that matches a pattern is a
 #: candidate for that field. Patterns are English-first because the evidence
@@ -411,7 +426,13 @@ def _candidates(evidence: dict) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 def _score_field(field: str, text: str) -> int:
-    return _matches(FIELD_TRIGGERS.get(field, []), text)
+    """How strongly a sentence answers this field's question.
+
+    The patterns are the legacy ones plus whatever `profile_triggers` adds for
+    the profile fields, so a field that asks the same question as an old one
+    keeps both wordings.
+    """
+    return _matches(profile_triggers.triggers_for(field), text)
 
 
 def _extract_local(field: str, candidates: list[dict], segments: list[dict],
@@ -443,7 +464,7 @@ def _extract_local(field: str, candidates: list[dict], segments: list[dict],
     if not _verify(quote, best['source'], best['page'], segments):
         return '', [], field_status.absence_status(coverage)
     used.add((best['source'], best['page'], best['index']))
-    frame = _FIELD_FRAMES.get(field, FIELD_LABELS.get(field, field))
+    frame = _frame_for(field)
     value = frame + quote
     return value, [{'key': '', 'page': best['page'], 'quote': quote,
                     'source': best['source']}], field_status.PRESENT
@@ -534,7 +555,33 @@ def _harvest(card: dict, fields: list[str], segments: list[dict], key: str) -> d
     return harvested
 
 
-def build_ledger(paper: dict, evidence: dict, *, analyzer=None, question: str = '') -> dict:
+#: The legacy profile each old kind maps onto, so a record classified under the
+#: exclusive kinds is still read for the right fields.
+_KIND_TO_PROFILE: dict[str, str] = {
+    'theoretical': 'theoretical_conceptual',
+    'empirical': 'empirical',
+    'method': 'methods_models_resources',
+    'review': 'literature_review_synthesis',
+}
+
+
+def field_names_for(profile: object, kind: object = None) -> list[str]:
+    """The fields to read a paper for.
+
+    A profile decides the set. Without one, the old exclusive kind is used,
+    because a record written before profiles existed still has to be read for
+    something — and mapping the four known kinds onto profiles keeps the two
+    paths giving the same answer instead of drifting apart.
+    """
+    name = str(profile or '').strip()
+    if not name:
+        name = _KIND_TO_PROFILE.get(str(kind or '').strip(), '')
+    names = profile_fields.fields_for(name) if name else list(profile_fields.SHARED_FIELDS)
+    return [field for field in names if profile_fields.is_known(field)]
+
+
+def build_ledger(paper: dict, evidence: dict, *, analyzer=None, question: str = '',
+                 profile: object = None) -> dict:
     """Produce one evidence ledger for one paper.
 
     The ledger is a structured research portrait: every field either holds a
@@ -553,7 +600,7 @@ def build_ledger(paper: dict, evidence: dict, *, analyzer=None, question: str = 
     key = _text_of(paper.get('key')) or _text_of(evidence.get('key'))
     title = _text_of(paper.get('title'))[:300]
     kind = classify_paper(paper, evidence)
-    field_names = list(FIELD_SPECS.get(kind, FIELD_SPECS['unknown']))
+    field_names = field_names_for(profile, kind)
     coverage = _coverage_of(evidence)
     segments = _segments(evidence)
     candidates = _candidates(evidence)
@@ -586,6 +633,18 @@ def build_ledger(paper: dict, evidence: dict, *, analyzer=None, question: str = 
         fields[field] = {'value': entry.get('value') or '',
                          'status': field_status.normalise(entry.get('status')),
                          'evidence': entry.get('evidence') or []}
+
+    # Fields this kind of research is not read for are recorded as
+    # `not_applicable` rather than left out. 「这一点对该研究类型不适用」 is a
+    # finding; a row that is simply missing teaches the reader nothing and
+    # leaves them unable to tell "not applicable" from "we failed to find it".
+    inapplicable = profile_fields.inapplicable_for(
+        profile or _KIND_TO_PROFILE.get(kind, ''))
+    for field in inapplicable:
+        if field in fields:
+            continue
+        fields[field] = {'value': '', 'status': field_status.NOT_APPLICABLE,
+                         'evidence': []}
 
     counts = field_status.count_by_status(fields)
     filled = counts[field_status.PRESENT]

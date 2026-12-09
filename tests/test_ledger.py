@@ -9,8 +9,9 @@ import re
 import pytest
 
 from paper_roulette.analysis import _sections
+from paper_roulette import profile_fields
 from paper_roulette.ledger import (
-    FIELD_SPECS, PAPER_KINDS, build_ledger, classify_paper,
+    FIELD_SPECS, PAPER_KINDS, build_ledger, classify_paper, field_names_for,
     ledger_to_analysis_card, slice_evidence,
 )
 
@@ -143,7 +144,10 @@ def test_ledger_fills_fields_only_from_verifiable_quotes():
     assert ledger['kind'] == 'empirical'
     assert ledger['coverage'] == 'fulltext'
     assert ledger['paper_key'] == 'A'
-    assert set(ledger['fields']) == set(FIELD_SPECS['empirical'])
+    # The field set comes from the profile the kind maps onto, plus the
+    # standards recorded as inapplicable.
+    assert set(ledger['fields']) == set(field_names_for('empirical')) | set(
+        profile_fields.inapplicable_for('empirical'))
 
     grounded = [name for name, entry in ledger['fields'].items() if entry['status'] == 'present']
     assert grounded, 'the fake evidence should light up at least one field'
@@ -157,14 +161,57 @@ def test_ledger_fills_fields_only_from_verifiable_quotes():
             assert quote_is_real(item['quote'], item['source'], item['page'], ev), (name, item)
 
 
-def test_ledger_fills_every_empirical_field_from_the_fake_evidence():
-    """The fake evidence was written to carry every empirical field."""
+def test_ledger_uses_the_profiles_field_set_when_given_one():
+    """A philosophy paper is not read for a sample size."""
+    ev = evidence(abstract=ABSTRACT)
+    ledger = build_ledger(paper(), ev, profile='philosophical_normative')
+    assert 'philosophical_question' in ledger['fields']
+    assert 'sample_data' not in ledger['fields']
+    assert 'experimental_design' not in [
+        name for name, entry in ledger['fields'].items()
+        if entry['status'] != 'not_applicable']
+
+
+def test_fields_that_do_not_apply_are_recorded_rather_than_omitted():
+    """「不适用」 is a finding; a missing row is not.
+
+    Without this, a reader seeing no sample-size row cannot tell whether the
+    tool judged it inapplicable, forgot to ask, or failed to find it.
+    """
+    ev = evidence(abstract=ABSTRACT)
+    ledger = build_ledger(paper(), ev, profile='philosophical_normative')
+    for name in profile_fields.inapplicable_for('philosophical_normative'):
+        entry = ledger['fields'].get(name)
+        assert entry is not None, name
+        assert entry['status'] == 'not_applicable', name
+
+
+def test_ledger_fills_every_field_the_fixture_carries():
+    """The fixture was written for the old empirical field set, not the new one.
+
+    So the assertion is not "all eleven profile fields are filled" — the
+    fixture text does not carry a hypotheses statement or an alternative
+    explanation. What it does show is that the profile's fields are the ones
+    being looked for, and that every one of them ends in a definite status
+    rather than a blank.
+    """
     ev = evidence(abstract=ABSTRACT)
     ledger = build_ledger(paper('How students negotiate AI feedback'), ev)
-    missing = [name for name, entry in ledger['fields'].items() if entry['status'] != 'present']
-    assert missing == []
-    assert ledger['filled'] == ledger['total'] == len(FIELD_SPECS['empirical'])
-    assert ledger['coverage_ratio'] == 1.0
+    assert set(ledger['fields']) >= set(field_names_for('empirical'))
+    for name, entry in ledger['fields'].items():
+        assert entry['status'] in ('present', 'not_applicable', 'not_found',
+                                   'not_reported', 'source_incomplete', 'uncertain'), name
+        if entry['status'] == 'present':
+            assert entry['evidence'], name
+    # The fixture does carry these, so the routing must have asked for them.
+    assert ledger['fields']['research_question']['status'] == 'present'
+    assert ledger['fields']['sample_data']['status'] == 'present'
+    assert ledger['fields']['analysis_method']['status'] == 'present'
+    assert ledger['filled'] == ledger['total'] - ledger['status_counts']['not_applicable'] \
+        - sum(1 for entry in ledger['fields'].values()
+              if entry['status'] not in ('present', 'not_applicable'))
+    assert ledger['coverage_ratio'] == round(
+        ledger['filled'] / ledger['total'], 4)
 
 
 def test_ledger_pages_are_real_physical_pages_and_abstract_has_none():
@@ -189,7 +236,8 @@ def test_ledger_leaves_unsupported_fields_empty():
     """
     ev = evidence(pages=(PAGE1,), abstract='')
     ledger = build_ledger(paper(), ev)
-    empty = [name for name, entry in ledger['fields'].items() if entry['status'] != 'present']
+    empty = [name for name, entry in ledger['fields'].items()
+             if entry['status'] not in ('present', 'not_applicable')]
     assert empty, 'fields without evidence must stay empty'
     for name in empty:
         entry = ledger['fields'][name]
@@ -223,7 +271,7 @@ def test_the_status_distinguishes_not_reported_from_material_we_could_not_read()
 def test_ledger_coverage_ratio_is_correct():
     ev = evidence(abstract=ABSTRACT)
     ledger = build_ledger(paper(), ev)
-    assert ledger['total'] == len(FIELD_SPECS[ledger['kind']])
+    assert ledger['total'] == len(ledger['fields'])
     assert ledger['filled'] == sum(1 for entry in ledger['fields'].values()
                                    if entry['status'] == 'present')
     assert ledger['coverage_ratio'] == round(ledger['filled'] / ledger['total'], 4)
@@ -250,7 +298,11 @@ def test_ledger_on_metadata_only_marks_everything_material_insufficient():
     ledger = build_ledger(paper(), ev)
     assert ledger['filled'] == 0
     assert ledger['coverage_ratio'] == 0.0
-    assert all(entry['status'] == 'source_incomplete' for entry in ledger['fields'].values())
+    # `not_applicable` fields stay inapplicable — the material being thin does
+    # not make a standard apply to this kind of research.
+    judged = {name: entry['status'] for name, entry in ledger['fields'].items()
+              if entry['status'] != 'not_applicable'}
+    assert judged and all(status == 'source_incomplete' for status in judged.values())
     assert all(entry['value'] == '' for entry in ledger['fields'].values())
     assert any('元数据' in w for w in ledger['warnings'])
 

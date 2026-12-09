@@ -665,8 +665,26 @@ async function consumeHandoff(){try{const key=localStorage.getItem('paper-roulet
 async function renderExplorer(){const handoff=await consumeHandoff();if(handoff&&state.current?.key!==handoff){try{state.current=(await api('/papers/'+handoff)).paper;state.feedback=(await api('/papers/'+handoff)).feedback}catch(e){notice('无法打开指定的论文：'+e.message,true)}}if(!state.current){$('#content').innerHTML=intro('PAPER EXPLORER','从一篇论文开始','抽取一篇论文，或从文献库中选择。')+`<div class="box"><label class="field">搜索文献<input id="explorer-search" type="search" placeholder="标题、作者或标签"></label><div id="explorer-results" class="paper-grid"></div></div>`;const search=()=>{const q=$('#explorer-search').value.toLowerCase();const items=state.papers.filter(p=>(p.title+' '+p.authors.join(' ')).toLowerCase().includes(q)).slice(0,12);$('#explorer-results').innerHTML=items.map(card).join('')||empty('没有找到匹配文献。');bindCards($('#explorer-results'))};$('#explorer-search').oninput=search;search();return}const p=state.current,f=state.feedback;$('#content').innerHTML=intro('PAPER EXPLORER','沿着一篇论文，往深处走','从问题和方法出发，把每一个判断带回证据。')+`<div class="detail-layout"><div><section class="box"><div class="paper-meta">${esc(p.year||'年份未提供')} · ${esc(p.journal||p.item_type||'Zotero 文献')}</div><h2 class="paper-title">${esc(p.title)}</h2><p class="paper-meta">${esc((p.authors||[]).join(' / '))}</p><div>${(p.tags||[]).slice(0,12).map(t=>`<span class="badge">${esc(t)}</span>`).join('')}</div><div class="actions"><a class="secondary" href="${esc(p.zotero_uri||'zotero://select/library/items/'+p.key)}">在 Zotero 中打开 ↗</a><button id="favorite" class="secondary">${f.favorite?'★ 已收藏':'☆ 收藏论文'}</button><button id="read" class="secondary">${f.read?'✓ 已读':'标记已读'}</button><button id="add-current" class="secondary">+ 加入速刷</button></div><h3>摘要</h3><p class="abstract-full">${esc(p.abstract||'Zotero 中没有摘要。AI 将检查全文是否可用，并说明材料范围。')}</p><p class="helper">Zotero key: ${esc(p.key)}${p.doi?' · DOI: '+esc(p.doi):''}</p></section><section class="box"><span class="section-kicker">PAPER EXPLORER</span><h2>AI 深度挖掘</h2><p class="muted">问题、理论、方法与操作化、隐含假设、局限、迁移可能、库内联系。</p><label class="field">想特别追问什么？<textarea id="paper-question" placeholder="选填，例如：这个研究如何把理论概念转成可观察的变量？"></textarea></label>${cloudConsent()}<div class="actions"><button id="analyze-paper" class="primary">开始深度挖掘 ↗</button><button id="related" class="secondary">查找语义关联</button></div><p class="helper">引文会逐字核对；页码标为 PDF 物理页。长文分段处理，材料缺失时会明确标注。</p><div id="paper-job"></div></section><section id="paper-report"></section><section id="related-results" class="paper-grid"></section></div><aside><section class="box"><span class="section-kicker">A THOUGHT TO KEEP</span><h2>给未来的自己</h2><label class="field">阅读笔记与灵感<textarea id="paper-note" rows="9" placeholder="一个问题，一点异议，或者一个意外的联系。">${esc(f.note||'')}</textarea></label><div class="actions"><button id="save-note" class="primary">保存笔记</button><button id="export-note" class="secondary">导出笔记 Markdown</button><a class="secondary" id="export-note-html" href="/api/notes/${esc(p.key)}/export?format=html" target="_blank" rel="noopener">复制到 OneNote</a></div><p class="helper">保存在本工具的探索记录中。</p></section><section class="box"><h3>不急着读完</h3><p class="muted">一次偶遇也可以只留下一个问题。收藏、跳过、回来再看，都算探索的一部分。</p><a class="link-button" href="#discoveries">回到我的发现 →</a></section></aside></div>`;$('#favorite').onclick=action(async()=>{state.feedback=await api('/papers/'+p.key+'/feedback',{favorite:!state.feedback.favorite});$('#favorite').textContent=state.feedback.favorite?'★ 已收藏':'☆ 收藏论文'});$('#read').onclick=action(async()=>{state.feedback=await api('/papers/'+p.key+'/feedback',{read:!state.feedback.read});$('#read').textContent=state.feedback.read?'✓ 已读':'标记已读'});$('#save-note').onclick=action(async()=>{state.feedback=await api('/papers/'+p.key+'/feedback',{note:$('#paper-note').value});notice('笔记已保存。')});$('#add-current').onclick=()=>addBasket(p);$('#export-note').onclick=action(async()=>{const text=$('#paper-note').value.trim();if(!text)throw Error('笔记是空的，没有可导出的内容。');const meta=[p.title,(p.authors||[]).join(' / '),p.year?String(p.year):'',p.journal||'',p.doi?'DOI: '+p.doi:''].filter(Boolean);const markdown=['---','title: "'+p.title.replace(/"/g,"'")+'"','paper_key: '+p.key,'---','','# '+p.title,'','> '+meta.join(' · '),'','## 我的笔记','',text,''].join('\n');try{await navigator.clipboard.writeText(markdown);notice('笔记已复制为 Markdown（含题录信息）。')}catch{const blob=new Blob([markdown],{type:'text/markdown'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=p.key+'-note.md';a.click();URL.revokeObjectURL(url);notice('笔记已导出为 Markdown 文件。')}});$('#analyze-paper').onclick=action(()=>startAnalysis({keys:[p.key],question:$('#paper-question').value},'#paper-job','#paper-report',{scope:'paper',key:p.key}));$('#related').onclick=action(async()=>{$('#related-results').innerHTML='<p class="loading"><span class="spinner"></span>查询现有语义索引…</p>';const result=await api('/semantic?seed_key='+p.key+'&limit=8');$('#related-results').innerHTML=result.papers.filter(x=>x.key!==p.key).map(card).join('')||empty('该论文暂无可用的索引邻居。');bindCards($('#related-results'));if(result.warnings?.length)notice(result.warnings.join('\n'))});}
 function coverageName(v){return ({fulltext:'全文',partial:'部分全文',abstract:'仅摘要',metadata:'仅元数据'})[v]||String(v||'见材料说明')}
 async function copyReport(reportId){const response=await fetch('/api/reports/'+reportId+'/markdown');const text=await response.text();try{await navigator.clipboard.writeText(text);notice('报告已复制到剪贴板。')}catch{notice('复制失败，请改用「下载 Markdown」。')}}
-const LEDGER_LABELS={research_question:'研究问题',theoretical_framework:'理论框架',core_constructs:'核心构念',argument_structure:'论证结构',assumptions:'隐含假设',limitations:'作者自陈局限',findings:'主要发现',unit_of_analysis:'分析单位',context:'研究情境',data:'数据',method:'方法',operationalization:'操作化',scope_and_inclusion:'范围与纳入标准',gaps:'研究缺口'};
+// The field and axis vocabularies come from the server (see /api/bootstrap),
+// because with ninety-odd field labels a second copy here drifts and the
+// reader ends up seeing an English field name inside a Chinese report.
+// These placeholders are replaced on boot; they exist so a render that races
+// the bootstrap shows nothing rather than a crash.
+let LEDGER_LABELS={};
+let LEDGER_LEGACY_LABELS={research_question:'研究问题',theoretical_framework:'理论框架',core_constructs:'核心构念',argument_structure:'论证结构',assumptions:'隐含假设',limitations:'作者自陈局限',findings:'主要发现',unit_of_analysis:'分析单位',context:'研究情境',data:'数据',method:'方法',operationalization:'操作化',scope_and_inclusion:'范围与纳入标准',gaps:'研究缺口'};
 const LEDGER_KINDS={theoretical:'理论论文',empirical:'实证论文',method:'方法论文',review:'综述',unknown:'类型未判定'};
+// Take the vocabularies the server owns. Called once, before the first render,
+// so every view below reads a single source of truth for field and axis names.
+function applyVocabulary(vocabulary){
+  if(!vocabulary)return;
+  if(vocabulary.fields)LEDGER_LABELS=vocabulary.fields;
+  if(vocabulary.axes)LEDGER_AXES=vocabulary.axes;
+  if(vocabulary.axis_labels)LEDGER_AXIS_LABELS=vocabulary.axis_labels;
+  if(vocabulary.profiles)LEDGER_PROFILES=vocabulary.profiles;
+  if(vocabulary.modules)LEDGER_MODULES=vocabulary.modules;
+  if(vocabulary.statuses)LEDGER_STATUS_LABELS=vocabulary.statuses;
+}
+function fieldLabel(name){return LEDGER_LABELS[name]||LEDGER_LEGACY_LABELS[name]||name}
 // Why a field is empty, per status. These are different sentences because they
 // are different findings: 「作者未报告」 is a claim about the paper, the others
 // are claims about what was read. Saying 「无可用证据」 for all of them was the
@@ -676,13 +694,19 @@ const LEDGER_EMPTY={present:'',not_applicable:'这一项对该研究类型不适
 // unresolved rather than given a sentence the record does not support.
 const LEDGER_LEGACY_EMPTY='旧记录未区分「作者未报告」与「未找到」，需人工确认';
 // The three axes and the profiles, in the same names the server module uses.
-// Kept here because the browser cannot import the Python vocabulary.
-const LEDGER_AXES={
+// These fallbacks are replaced on boot by whatever /api/bootstrap serves, so
+// the Python modules stay the single source of truth; they are here only so a
+// render that somehow precedes the bootstrap still shows Chinese rather than
+// raw keys.
+let LEDGER_AXES={
   document_genres:{research_article:'研究论文',review_article:'综述论文',essay:'论说文',book_chapter:'书籍章节',conference_paper:'会议论文',dissertation:'学位论文',research_report:'研究报告',method_resource_paper:'方法或资源论文'},
   knowledge_operations:{empirical_testing:'实证检验',interpretation:'阐释',theory_construction:'理论建构',theory_synthesis:'理论综合',conceptual_analysis:'概念分析',normative_argument:'规范性论证',historical_explanation:'历史解释',method_development:'方法开发',evidence_synthesis:'证据综合',formal_derivation:'形式推导',speculative_reasoning:'思辨推理'},
   evidence_regimes:{empirical:'经验材料',experimental:'实验',statistical:'统计',interview_observational:'访谈或观察',textual:'文本',archival:'档案',historical:'史料',conceptual:'概念',formal_mathematical:'形式或数学',computational:'计算',mixed:'混合'},
 };
-const LEDGER_PROFILES={empirical:'实证研究',qualitative_mixed:'定性与混合方法',theoretical_conceptual:'理论与概念研究',philosophical_normative:'哲学与规范研究',interpretive_humanities:'阐释与人文研究',historical_archival:'历史与档案研究',literature_review_synthesis:'综述与知识综合',methods_models_resources:'方法、模型与资源'};
+let LEDGER_PROFILES={empirical:'实证研究',qualitative_mixed:'定性与混合方法',theoretical_conceptual:'理论与概念研究',philosophical_normative:'哲学与规范研究',interpretive_humanities:'阐释与人文研究',historical_archival:'历史与档案研究',literature_review_synthesis:'综述与知识综合',methods_models_resources:'方法、模型与资源'};
+let LEDGER_MODULES={formal:'形式研究',speculative:'思辨与未来研究'};
+let LEDGER_AXIS_LABELS={document_genres:'文本类型',knowledge_operations:'知识活动',evidence_regimes:'证据制度'};
+let LEDGER_STATUS_LABELS={};
 function emptyReason(field){
   const status=field&&field.status;
   if(status==='no_evidence')return LEDGER_LEGACY_EMPTY;
@@ -691,7 +715,7 @@ function emptyReason(field){
 function ledgerView(ledger){
   if(!ledger||!ledger.fields||!Object.keys(ledger.fields).length)return '';
   const rows=Object.entries(ledger.fields).map(([name,field])=>{
-    const label=LEDGER_LABELS[name]||name;
+    const label=fieldLabel(name);
     if(!field.value||field.status==='no_evidence'||field.status==='not_reported'||field.status==='not_found'||field.status==='source_incomplete'||field.status==='not_applicable'){
       const review=field.status==='no_evidence'||field.needs_review;
       return `<div class="ledger-row empty"><span class="ledger-name">${esc(label)}</span><span class="ledger-empty${review?' review':''}">${esc(emptyReason(field))}</span></div>`;
@@ -712,11 +736,21 @@ function ledgerView(ledger){
 function profileLine(profile){
   if(!profile)return '';
   const parts=[];
-  for(const [axis,label] of [['document_genres','文本类型'],['knowledge_operations','知识活动'],['evidence_regimes','证据制度']]){
+  // The axis order and names come from the server vocabulary; the fallback
+  // order is the same one document_profile.AXES declares.
+  const axes=Object.keys(LEDGER_AXIS_LABELS).length?Object.keys(LEDGER_AXIS_LABELS):['document_genres','knowledge_operations','evidence_regimes'];
+  for(const axis of axes){
+    const label=LEDGER_AXIS_LABELS[axis]||axis;
     const names=(profile[axis]||[]).map(item=>LEDGER_AXES[axis]?.[item.label]||item.label);
-    parts.push(`${label}：${names.length?names.map(esc).join(' / '):'未判定'}`);
+    const review=(profile[axis]||[]).some(item=>item.needs_review);
+    parts.push(`${label}：${names.length?names.map(esc).join(' / '):'未判定'}${review?'（需确认）':''}`);
   }
-  const profiles=(profile.research_profiles||[]).map(item=>LEDGER_PROFILES[item.profile]||item.profile);
+  const profiles=(profile.research_profiles||[]).map(item=>{
+    const name=LEDGER_PROFILES[item.profile]||item.profile;
+    const modules=(item.modules||[]).map(m=>LEDGER_MODULES[m]||m);
+    const status=item.status==='provisional'?'（仅题录/摘要，初步）':(item.status==='needs_review'?'（需确认）':'');
+    return `${name}${modules.length?'＋'+modules.join('＋'):''}${status}`;
+  });
   if(profiles.length)parts.push(`研究画像：${esc(profiles.join(' / '))}`);
   const note=profile.migrated?'（三轴为迁移所得，未做判断，需人工确认）':'';
   return `<p class="coverage">${parts.join(' · ')}${note}</p>`;
@@ -847,7 +881,7 @@ const renderShelf=async()=>{const data=await api('/picks');const rows=data.picks
 $('#subscribe').onclick=action(async()=>{await api('/subscriptions',{name:$('#journal-name').value,url:$('#journal-url').value,issn:$('#journal-issn').value});notice('订阅已添加。');await renderSubs()});await renderSubs();await renderShelf();}
 window.addEventListener('hashchange',()=>route().catch(e=>notice(e.message,true)));
 $('#connection').onclick=action(async()=>{$('#status-content').textContent='正在检查…';$('#status-dialog').showModal();const status=await api('/status');$('#status-content').textContent=JSON.stringify(status,null,2)});$('#close-status').onclick=()=>$('#status-dialog').close();$('#refresh-library').onclick=action(async()=>{await loadLibrary(true);notice('文献库已刷新。');await route()});
-(async()=>{try{const bootstrap=await api('/bootstrap');state.token=bootstrap.token;state.ai=bootstrap.ai;$('#content').innerHTML='<p class="loading"><span class="spinner"></span>连接 Zotero，读取文献与合集…</p>';await loadLibrary();await route()}catch(error){notice(error.message+'（'+(error.stack||'').split('\n')[1]+'）',true);console.error('[Paper Roulette] 启动失败',error);$('#content').innerHTML=empty('页面没有加载完：'+error.message)}})();
+(async()=>{try{const bootstrap=await api('/bootstrap');state.token=bootstrap.token;state.ai=bootstrap.ai;applyVocabulary(bootstrap.vocabulary);$('#content').innerHTML='<p class="loading"><span class="spinner"></span>连接 Zotero，读取文献与合集…</p>';await loadLibrary();await route()}catch(error){notice(error.message+'（'+(error.stack||'').split('\n')[1]+'）',true);console.error('[Paper Roulette] 启动失败',error);$('#content').innerHTML=empty('页面没有加载完：'+error.message)}})();
 
 /* ---------------------------------------------------------------- bridge lab */
 

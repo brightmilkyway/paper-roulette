@@ -32,6 +32,9 @@ from .bridge import BridgeError, bridge_summary, review_question as bridge_revie
 from . import bridge_explore
 from .zotero import ZoteroGateway, IntegrationError
 from .analysis import Analyzer, AnalysisError
+from . import document_profile
+from . import field_status
+from . import profile_fields
 
 ROOT = Path(__file__).resolve().parent.parent
 # The settings file is consulted after the environment, so an exported
@@ -362,7 +365,21 @@ def create_app(gateway=None, analyzer=None, store=None):
     def bootstrap():
         return {'token': app.state.token, 'ai': a.status(), 'version': '0.1.0',
                 'scope_note': '阅读状态与访问时间仅指本工具内的记录。', 'session': 'Paper Roulette',
-                'demo': app.state.demo}
+                'demo': app.state.demo,
+                # The field and axis vocabularies are owned by the server
+                # modules. The browser gets them rather than keeping a second
+                # copy: with ninety-odd field labels a duplicated map drifts,
+                # and the reader then sees an English field name in a Chinese
+                # report.
+                'vocabulary': {
+                    'fields': profile_fields.FIELD_LABELS,
+                    'axes': {axis: document_profile.VOCABULARY[axis]
+                             for axis in document_profile.AXES},
+                    'axis_labels': document_profile.AXIS_LABELS,
+                    'profiles': document_profile.PROFILES,
+                    'modules': document_profile.MODULES,
+                    'statuses': field_status.STATUS_LABELS,
+                }}
 
     @app.get('/api/status')
     def status():
