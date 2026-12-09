@@ -206,7 +206,7 @@ def test_a_quote_retrieved_from_the_source_can_support_a_claim(settings):
         if 'dimension' in data:
             # Cite the retrieved quote, with its real physical page.
             return response({
-                'cells': [{'key': 'AAAA0001', 'value': 'diary study', 'status': 'grounded',
+                'cells': [{'key': 'AAAA0001', 'value': 'diary study', 'status': 'present',
                            'evidence': [{'key': 'AAAA0001', 'page': 7, 'quote': quote, 'source': 'pdf'}]}],
                 'contrasts': [],
                 'dimension_verdict': ''})
@@ -222,7 +222,7 @@ def test_a_quote_retrieved_from_the_source_can_support_a_claim(settings):
     cells = (result.get('matrix') or {}).get('cells') or []
     assert cells, result.get('matrix')
     cell = cells[0]
-    assert cell['status'] == 'grounded'
+    assert cell['status'] == 'present'
     assert cell['evidence'], 'the retrieved quote was rejected'
     assert cell['evidence'][0]['quote'] == quote
     assert cell['evidence'][0]['page'] == 7
@@ -258,4 +258,7 @@ def test_a_quote_that_is_not_in_the_source_is_still_rejected(settings):
     cells = (result.get('matrix') or {}).get('cells') or []
     assert cells
     assert cells[0]['evidence'] == [], 'a quote absent from the source was accepted'
-    assert cells[0]['status'] == 'no_evidence'
+    # A value whose evidence failed verification is not a sourced value. It is
+    # `uncertain` rather than `not_found`: something was claimed and could not
+    # be shown, which is a different fact from nothing being claimed at all.
+    assert cells[0]['status'] == 'uncertain'

@@ -65,7 +65,22 @@ def stage_handler(payload):
         return response({'claims': [claim()]})
     if '你要还原' in messages:
         return response(structure())
+    if '互相独立' in messages:
+        return response(classification())
     return response(report(headings=tuple(name for name, _ in MOCK_STEPS) + (CHECK_SECTION,)))
+
+
+def classification():
+    """A three-axis answer. One axis carries two labels on purpose.
+
+    A single label per axis would not test the thing the axes exist for: that
+    a paper can be more than one kind of thing at once.
+    """
+    return {'document_genres': [{'label': 'research_article', 'confidence': 0.9},
+                                {'label': 'conference_paper', 'confidence': 0.4}],
+            'knowledge_operations': [{'label': 'empirical_testing', 'confidence': 0.8}],
+            'evidence_regimes': [{'label': 'statistical', 'confidence': 0.7}],
+            'research_profiles': [{'profile': 'empirical', 'confidence': 0.85}]}
 
 
 def response(data, *, finish='stop', usage=None):
@@ -118,7 +133,7 @@ def test_environment_overrides_and_requests(settings):
         assert request.headers['Authorization'] == 'Bearer override-secret'
         assert payload['model'] == 'test-model'
         assert payload['response_format'] == {'type': 'json_object'}
-        assert payload['max_tokens'] == {1: 6000, 2: 3000}.get(len(calls), 16000)
+        assert payload['max_tokens'] == {1: 6000, 2: 3000, 3: 2000}.get(len(calls), 16000)
         assert sum(len(m['content']) for m in payload['messages']) <= MAX_INPUT_CHARS
         return stage_handler(payload)
 
@@ -126,7 +141,9 @@ def test_environment_overrides_and_requests(settings):
                             'PAPER_ROULETTE_AI_MODEL': 'test-model', 'PAPER_ROULETTE_AI_API_KEY': 'override-secret'})
     result = ai.analyze(paper(), evidence(), 'What changes?', related=[{'key': 'B', 'title': 'Related',
                                                                  'abstract': 'Secret related fulltext view'}])
-    assert len(calls) == 3
+    # Four stages: the page-anchored extraction, the structure pass, the
+    # three-axis classification, and the final report.
+    assert len(calls) == 4
     # The headings now come from the paper's own reconstructed structure.
     assert [s['heading'] for s in result['sections']] == [
         '提出研究问题', '报告发现', '与既有工作对照', CHECK_SECTION]
@@ -136,9 +153,9 @@ def test_environment_overrides_and_requests(settings):
     assert ref['page'] == 1 and ref['verified'] is True
     assert 'label' not in ref
     assert 'Secret related fulltext view' not in json.dumps(calls)
-    assert result['usage']['prompt_tokens'] == 30
-    assert result['usage']['prompt_tokens_details']['cached_tokens'] == 6
-    assert len(result['audit']['requests']) == 3
+    assert result['usage']['prompt_tokens'] == 40
+    assert result['usage']['prompt_tokens_details']['cached_tokens'] == 8
+    assert len(result['audit']['requests']) == 4
     assert 'override-secret' not in json.dumps(result)
     assert any('物理页' in w for w in result['warnings'])
 
@@ -279,7 +296,8 @@ def test_transient_status_retries_once_then_succeeds(settings, monkeypatch):
         return stage_handler(json.loads(request.content))
 
     result = analyzer(handler).analyze(paper(), evidence())
-    assert len(calls) == 4
+    # Four stages, plus the one retry after the 503.
+    assert len(calls) == 5
     assert result['audit']['requests'][0]['http_status'] == 503
 
 
@@ -570,7 +588,12 @@ def test_final_cannot_invent_an_unsent_quote_even_if_in_original(settings):
 
     def handler(request):
         calls.append(request)
-        return response({'claims': []} if len(calls) == 1 else report())
+        payload = json.loads(request.content)
+        messages = json.dumps(payload.get('messages'), ensure_ascii=False)
+        # An empty extraction means the final stage has nothing it may cite.
+        if '摘取最多' in messages:
+            return response({'claims': []})
+        return stage_handler(payload)
 
     result = analyzer(handler).analyze(paper(), evidence())
     assert result['sections'][0]['claims'][0]['kind'] == 'uncertain'
@@ -585,7 +608,9 @@ def test_escaped_question_and_source_still_obey_request_budget(settings):
         assert sum(len(m['content']) for m in payload['messages']) <= MAX_INPUT_CHARS
         calls.append(payload)
         data = json.loads(payload['messages'][1]['content'])
-        return response({'claims': []} if 'original_sources' in data else report(claims=[]))
+        if 'original_sources' in data:
+            return response({'claims': []})
+        return stage_handler(payload)
 
     result = analyzer(handler).analyze(paper(), evidence('a\\n' * 20000), '\\n' * 1000)
     assert result['kind'] == 'paper'
@@ -620,7 +645,8 @@ def test_default_client_ignores_malformed_inherited_proxy(settings, monkeypatch)
     monkeypatch.setattr('paper_roulette.analysis.httpx.Client', factory)
     result = Analyzer(environ={}).analyze(paper(), evidence())
     assert result['kind'] == 'paper'
-    assert len(calls) == 3
+    # Four stages now: extraction, structure, classification, final.
+    assert len(calls) == 4
     assert all(o['trust_env'] is False and o['proxy'] is None for o in options)
 
 

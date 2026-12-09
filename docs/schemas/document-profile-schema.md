@@ -1,17 +1,16 @@
 # 文档画像 schema v2（DocumentProfile）
 
 状态：**三轴结构与多标签已实施**（`paper_roulette/document_profile.py`，2026-12-09）；
-**从正文自动判定三轴未实施**（当前只在迁移时从旧 `kind` 折叠出研究画像，并标
-`needs_review`）
+**三轴的正文自动判定已实施**（`analysis.py` 的 `classify()`，独立一次模型调用，
+2026-12-09）；八 Profile 的字段集与评价维度**未实施**（见 `research-profiles.md`）
 日期：2026-12-08（2026-12-09 更新状态）
 相关：`docs/ADR-019.md`、`docs/schemas/research-profiles.md`、
 `docs/schemas/argument-graph-schema.md`、`docs/schemas/evidence-model.md`、
 `docs/schemas/migration-plan.md`、`docs/compliance-remediation.md`
 
 本文定义 schema v2 的文档画像：三个独立分类轴加上 Profile 归属与覆盖度。
-**当前分类仍是单一互斥值** `PAPER_KINDS = ('theoretical', 'empirical', 'method',
-'review', 'unknown')`（`ledger.py:41`）——它继续用于决定抽取哪套字段集，
-而画像作为新增结构挂在旁边。
+旧的单一互斥值 `PAPER_KINDS`（`ledger.py:41`）继续用于决定抽取哪套字段集，
+画像作为新增结构挂在旁边，两者并存。
 
 ---
 
@@ -125,19 +124,39 @@
 
 **旧字段继续可读。** schema v2 是新增，不是替换；在迁移验证完成前不删除旧字段。
 
-## 7. 待核
+## 7. 实施记录与待核
 
-- **三个轴还没有从正文自动判定。** 已实施的是数据结构、多标签归一、置信度与
-  弃权规则；判定本身尚未接进分析流程。当前 `build_ledger` 只做迁移式折叠：
-  从旧 `kind` 推出研究画像，三轴留空并标 `needs_review: true`（`migrated` 为真），
-  界面据此说「未做三轴判断」。
+**三轴判定已接入（2026-12-09）**：`analysis.py` 的 `classify()` 是**独立一次模型调用**
+（stage 名 `paper:classify`），与结构还原分开。理由：重建论证与判断研究类型是两个问题，
+问在一起会让一个答案带偏另一个。
+
+三条落在代码里的规则：
+
+1. **status 由覆盖度决定，不由模型自评**——`document_profile.status_for()`。
+   全文才 `confirmed`，摘要/题录一律 `provisional`。模型看不到自己读了多少，
+   这一点是运行期事实。
+2. **失败不等于判断**。分类调用失败、答案全在词表外、答案被截断，三者都退回
+   「未分类」：`migrated: true` + 空轴 + warnings，研究画像取自旧 `kind`（若有）
+   并标 `needs_review`。空轴必须能与「判过、确实都不适用」分辨。
+3. **越界置信度不为「确定」**——`7` 不截断成 `1.0`，而是 `None`。
+
+实测（2026-12-09，读回核对）：一次全文分析产出五个阶段
+`extract:1 → paper:structure → paper:classify → paper:final`，画像三轴多标签、
+`confirmed`、`coverage` 对象带真实页数。
+
+**待核**：
+
 - **取值表尚未在真实语料上校准。** 现在的取值是按学科经验列的，
   可能在实际论文上出现「哪个都不像」的常见情况，需要用真实语料核。
 - **一个标签的 `evidence` 该指向什么未定。** 分类依据通常是一段话而不是一句引文，
   当前写作 `evidence: []` 并留空。
 - **轴的取值是否够用未验证。** 特别是 Evidence Regime 的
   `interview_observational` 与 `empirical` 在实际判定中可能难以分开。
-- **实测记录**：一个只靠标题+摘要的 `classify_paper` 可以返回 `unknown`，
-  于是迁移出来的画像既 `migrated: true` 又 `profiles: []`。这是诚实的结果
-  （旧类型判不出来就不编一个），但界面必须能说清「未判定」与「判过但不适用」
-  的差别，否则读起来像一个 bug。
+- **多一次模型调用的成本未实测。** 结构还原已经多一次，现在再多一次分类，
+  每篇共四次调用。省掉分类会失去画像，所以不建议合并；但真实用量要量一次。
+- **实测记录**：只靠标题+摘要时 `classify_paper` 可以返回 `unknown`，于是画像
+  既 `migrated: true` 又 `profiles: []`。这是诚实的结果（旧类型判不出来就不编），
+  但界面要说清「未判定」与「判过但不适用」的差别。
+- **八 Profile 的字段集与评价维度还没接。** 现在是「画像标出来了，但抽取仍然用
+  旧五类的字段集」。Profile 要真正改变抽取什么字段，还需要 `FIELD_SPECS` 按
+  Profile 分流。

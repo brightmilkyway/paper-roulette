@@ -1027,7 +1027,11 @@ class DemoAnalyzer:
                                 .get("evidence", [])[:1]]
                 cells.append({"key": key, "dimension": dimension["name"],
                               "value": "演示性取值：用于渲染比较矩阵。",
-                              "status": "grounded" if evidence else "no_evidence",
+                              # The six-value vocabulary, so the demo exercises
+                              # the same branch as a real run. `no_evidence`
+                              # here would be a record that never said which
+                              # kind of emptiness it meant.
+                              "status": "present" if evidence else "source_incomplete",
                               "evidence": evidence})
             pairs = [[str((card.get("source_keys") or [""])[0]) for card in cards[:2]]]
             contrasts.append({

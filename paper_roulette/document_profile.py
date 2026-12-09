@@ -41,6 +41,8 @@ than being shown a confident-looking axis.
 """
 from __future__ import annotations
 
+from .field_status import is_full_coverage
+
 #: The three axes, in the order they are decided. Metadata is consulted first
 #: because it is always available; the body signals can only refine it.
 AXES: tuple[str, ...] = ('document_genres', 'knowledge_operations', 'evidence_regimes')
@@ -267,6 +269,37 @@ def from_legacy_kind(kind: object) -> list[dict]:
     if not name:
         return []
     return [{'profile': name, 'confidence': None, 'status': NEEDS_REVIEW, 'modules': []}]
+
+
+def status_for(coverage: object) -> str:
+    """`confirmed` only when the whole readable text was available.
+
+    A judgement from a title and an abstract is a judgement about a title and
+    an abstract. Calling it confirmed would let a provisional label be read as
+    the result of reading the paper (proposal §10).
+    """
+    return CONFIRMED if is_full_coverage(coverage) else PROVISIONAL
+
+
+def from_answer(answer: object, *, document_id: str = '',
+                evidence: object = None) -> dict:
+    """A model's answer, normalised into a DocumentProfile.
+
+    Deliberately takes no `kind` and maps nothing from it. Filling a missing
+    profile from the old single kind here looked convenient and was wrong: it
+    made "the model answered" and "we fell back to the old kind" produce the
+    same object, so the caller could not tell which had happened. The caller
+    that wants the fallback asks for it explicitly (see
+    ``Analyzer.classify``), and marks it.
+    """
+    answer = answer if isinstance(answer, dict) else {}
+    axes = {axis: answer.get(axis) for axis in AXES}
+    return build(document_id,
+                 axes=axes if any(axes.values()) else None,
+                 profile_list=answer.get('research_profiles'),
+                 evidence=evidence,
+                 status=status_for((evidence or {}).get('coverage')
+                                   if isinstance(evidence, dict) else None))
 
 
 def build(document_id: str, *, kind: object = None, axes: dict | None = None,
