@@ -34,5 +34,36 @@
 3. **设计**（`docs/ADR-019.md` 与 `docs/schemas/`）——schema v2 与 Profile 规范初稿。
    提案第 27 节要求「先写 ADR 和 schema」，本轮的产出顺序按此执行。
 
-**尚未做的事**：提案里没有一条已在代码中实施。本轮只落设计文档、许可登记与数据模型，
-不改 `analysis.py` 的分析流程。
+**实施情况（2026-12-09 更新）**：提案里凡是能落地的部分**都已实施**。
+原条目写于 2026-12-08，当时只有设计文档；现在的状态是：
+
+| 提案部分 | 状态 | 落点 |
+|---|---|---|
+| §9 三轴分类 | 已实施 | `document_profile.py`、`analysis.classify()` |
+| §10 DocumentProfile | 已实施 | `document_profile.py` |
+| §11 ArgumentGraph（节点/归属） | 已实施 | `argument_graph.py` |
+| §11.2 论证关系（边） | 已实施 | `argument_graph.add_edges()`，stage `paper:relate` |
+| §11.5 六值缺失状态 | 已实施 | `field_status.py` |
+| §12 八个 Profile | 已实施 | `profile_fields.py`、`profile_triggers.py` |
+| §15 Screening 扩展 | 已实施 | `analysis._screen()` 的四个新字段 |
+| §16 S1 可比性 | 已实施 | `analysis._comparability()` |
+| §16 S2–S4、§17 分歧类型 | 已实施 | `relations.py`、合成阶段 S3/S4 |
+| §18 Profile 专属评价 | 已实施 | `profile_evaluation.py`、`analysis.evaluate()` |
+| §19 ledger 改造 | 已实施 | `ledger.py`（schema v2 + 六值状态） |
+| §20 analysis 改造 | 已实施 | 见 `docs/AGRA-repo-audit.md` 逐条 |
+| §21 渐进式迁移 | 已实施（读取层） | `migrate.py`；不写回数据 |
+| §22–24 验证与评测协议 | 可机械化的部分已实施 | `evaluation_protocol.py`；**语料为空** |
+| §29 禁止项 | 已核 | 见本轮核验脚本结论 |
+
+**仍未实施**（都是提案本身没有要求、或本轮明确排除的）：
+
+- 跨论文关系图的独立存储（提案 §1.5 的设计，目前跨论文关系存在每条对照的裁决里）；
+- 同时带两个主 Profile（目前是一个主 Profile + 若干模块）；
+- 思辨模块的 `counterfactual_reasoning` 等字段；
+- 新增 evidence source 类型（`metadata`/`user_note`）；
+- 把迁移结果写回数据（读取层已接，不改写历史记录）；
+- 跨学科测试语料（40–60 篇），因此没有人工基线，也没有设任何准确率阈值。
+
+提案第 27 节要求的顺序（先核查、先写 ADR 与 schema、先做许可登记）都按原样执行了：
+`docs/AGRA-repo-audit.md`、`docs/ADR-019.md`、`docs/schemas/`、
+`docs/licensing-register.md`、`docs/compliance-remediation.md`。
