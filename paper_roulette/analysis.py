@@ -127,6 +127,21 @@ pdf 的 page 只能是提供的 PDF 物理页，从1开始；绝不推算印刷�
 证据每条不超过240字符，每个论断最多2条证据，论断文字不超过700字符。'''
 
 
+def _provisional_value(value: object, has_abstract: bool, limit: int = 200) -> str:
+    """A screening judgement, or an honest "cannot tell".
+
+    These fields come from a catalogue row. Without an abstract the model has
+    only a title, and a research type inferred from a title is not a judgement
+    worth printing — so it says 无法判断 rather than guessing. The wording
+    differs between the two cases because "we had nothing to go on" and "there
+    was an abstract and it did not say" are different limits.
+    """
+    text = str(value or '').strip()
+    if not has_abstract:
+        return '无法判断（仅题录）'
+    return text[:limit] if text else '无法判断'
+
+
 def _review_kind(value: object) -> str:
     """The review type named in an extracted field value, or an empty string.
 
@@ -1681,11 +1696,18 @@ class Analyzer:
         task = ('你在替一位研究者筛选一份期刊目录。只返回 JSON：'
                 '{"dimensions":["你判断这批目录时实际使用的维度"],'
                 '"picks":[{"external_id":"原样回填","rank":1,"fit":"为什么值得读（要具体，指向这篇做了什么、'
-                '与提问的哪一点相关）","caution":"读的时候要注意什么或它的局限"}],'
+                '与提问的哪一点相关）","caution":"读的时候要注意什么或它的局限",'
+                '"likely_research_profile":"据题录与摘要推测的研究类型",'
+                '"knowledge_contribution":"这篇看起来贡献了什么（一个短语）",'
+                '"argumentative_approach":"它看起来用什么方式立论（一个短语）",'
+                '"research_relevance":"与提问的关系（≤40字）"}],'
                 '"rejected_note":"整体说明其余条目不入选的理由"}。'
                 '规则：① 只依据给出的标题与摘要判断，摘要缺失时必须在 fit 或 caution 里说明依据不足；'
                 '② 不要因为标题里有相同词就认为相关；③ 宁缺毋滥，宁可少选也不要凑数；'
-                '④ max_picks 是上限不是目标，不值得就少给；⑤ 不要复述摘要，要说这篇对你的问题意味着什么。')
+                '④ max_picks 是上限不是目标，不值得就少给；⑤ 不要复述摘要，要说这篇对你的问题意味着什么。\n'
+                '⑥ **likely_research_profile / knowledge_contribution / argumentative_approach 只是'
+                '题录与摘要层面的初步判断，不是读完全文的分析结果**：拿不准就写「无法判断」，'
+                '不要为了填满字段而猜。摘要缺失时这三项一律写「无法判断」。')
         by_id = {item['external_id']: item for item in prepared}
         picked: dict[str, dict] = {}
         notes = []
@@ -1726,12 +1748,31 @@ class Analyzer:
                 if ident not in by_id or ident in picked:
                     continue
                 rank = row.get('rank')
+                # The §15 fields. Every one of them is a judgement from a
+                # title and an abstract, which is a different kind of claim
+                # from the analysis of a paper that was read — so each is
+                # marked provisional and the interface says so. A missing
+                # abstract makes them unanswerable, and they say that rather
+                # than being filled in.
+                has_abstract = by_id[ident]['has_abstract']
                 picked[ident] = {
                     'external_id': ident,
                     'rank': int(rank) if isinstance(rank, (int, float)) and not isinstance(rank, bool) else 999,
                     'fit': str(row.get('fit') or '')[:1200],
                     'caution': str(row.get('caution') or '')[:800],
-                    'has_abstract': by_id[ident]['has_abstract'],
+                    'has_abstract': has_abstract,
+                    'likely_research_profile': _provisional_value(
+                        row.get('likely_research_profile'), has_abstract),
+                    'knowledge_contribution': _provisional_value(
+                        row.get('knowledge_contribution'), has_abstract),
+                    'argumentative_approach': _provisional_value(
+                        row.get('argumentative_approach'), has_abstract),
+                    'research_relevance': _provisional_value(
+                        row.get('research_relevance'), has_abstract, 400),
+                    # Says where these came from, so a screening result is
+                    # never read as the product of reading the paper.
+                    'judgement_basis': 'title_and_abstract' if has_abstract else 'title_only',
+                    'provisional': True,
                 }
         ordered = sorted(picked.values(), key=lambda row: (row['rank'], row['external_id']))[:max_picks]
         audit = self._audit(requests)
@@ -1740,10 +1781,16 @@ class Analyzer:
         if thin:
             warnings.append(f'{len(thin)} 条入选条目没有摘要，判断仅依据标题。')
         warnings.append('筛选依据是目录提供的标题与摘要，不是全文；入选不等于结论可靠。')
+        warnings.append('研究类型、知识贡献与立论方式三项都是题录/摘要层面的**初步判断**（provisional），'
+                        '不是读完全文的分析结果，不能与单篇分析里的同类字段等同看待。')
         return self._safe({
             'kind': 'screen', 'question': question, 'dimensions': dimensions,
             'picks': ordered, 'reviewed': len(prepared),
             'rejected_note': ' '.join(notes)[:1500],
+            # The whole stage judges from a catalogue row, so the result carries
+            # that fact once as well as per pick.
+            'judgement_basis': 'title_and_abstract',
+            'provisional': True,
             'warnings': warnings, 'model': self._settings.model, 'provider': self._settings.provider,
             'usage': audit['usage'], 'audit': audit,
         })
