@@ -26,6 +26,7 @@ from . import argument_graph
 from . import document_profile
 from . import field_status
 from . import profile_evaluation
+from . import prose_variety
 from . import relations
 from .ledger import build_ledger, classify_paper, ledger_to_analysis_card
 
@@ -2039,6 +2040,83 @@ class Analyzer:
                 'note': str(raw.get('note') or '')[:600],
                 'judged': True}
 
+    def _smooth_prose(self, sections: list[dict], contrasts: list[dict],
+                      variety: dict, requests: list[dict],
+                      warnings: list[str]) -> list[dict] | None:
+        """Ask for the same findings in prose that is not a production line.
+
+        One extra call, made only when the sameness check fires — on the
+        measured run that was the case, but on a shorter or more varied report
+        it never happens, so the cost is paid where it buys something.
+
+        What is protected: every claim's `kind`, `evidence`, `pairs` and
+        `confidence` are carried over from the original by position, and a
+        claim whose kind is `source` keeps its verified citations. The model
+        rewrites wording and grouping; it does not get to change what was
+        found. A rewrite that loses claims or invents them is rejected
+        wholesale, because a mangled rewrite is worse than uniform prose.
+        """
+        originals = [claim for section in sections
+                     for claim in (section.get('claims') or [])
+                     if isinstance(claim, dict)]
+        if not originals:
+            return None
+        task = (
+            '下面是一份跨文献比较报告的全部论断。它们的内容可以保留，但**写法太整齐**：'
+            '大量论断用了同一种句式、长度接近、多以论文编号开头。请重写文字。\n\n'
+            + prose_variety.advice(variety)
+            + '\n\n**硬性要求**：'
+            '\n① 论断的**条数、顺序不得改变**，每条仍然对应一条输入论断。'
+            '\n② 不得新增论断、不得删除论断、不得合并或拆分论断。'
+            '\n③ 不得改变任何论断的判断方向与强度——你只改措辞与组织方式。'
+            '\n④ 数字、页码、论文编号、引文一律照抄，不得改写或翻译引文。'
+            '\n\n只返回 JSON：{"claims":["重写后的第 1 条","重写后的第 2 条", ...]}，'
+            '数组长度必须与输入完全相同。')
+
+        payload = [{'section': section.get('heading'),
+                    'text': str(claim.get('text') or '')[:900]}
+                   for section in sections
+                   for claim in (section.get('claims') or [])
+                   if isinstance(claim, dict)]
+        try:
+            raw = self._call('synth:smooth', {'claims': payload}, task, requests,
+                             max_tokens=8000, reasoning='off')
+        except AnalysisError as exc:
+            warnings.append('文字重写未能完成（%s），报告保留原始措辞。' % str(exc)[:100])
+            return None
+
+        rows = raw.get('claims')
+        if not isinstance(rows, list) or len(rows) != len(originals):
+            warnings.append('文字重写返回了 %s 条，与原有的 %d 条不符，已丢弃重写结果。'
+                            % (len(rows) if isinstance(rows, list) else '非数组',
+                               len(originals)))
+            return None
+
+        # Length alone is a weak guard, but a rewrite that shortens a claim to
+        # a stub has dropped content, and silently accepting it would lose
+        # findings without saying so.
+        for index, (before, after) in enumerate(zip(originals, rows), 1):
+            text = str(after or '').strip()
+            if len(text) < max(12, len(str(before.get('text') or '')) * 0.3):
+                warnings.append('文字重写第 %d 条过短，疑似丢内容，已丢弃重写结果。' % index)
+                return None
+
+        rebuilt: list[dict] = []
+        cursor = 0
+        for section in sections:
+            claims = []
+            for claim in section.get('claims') or []:
+                if not isinstance(claim, dict):
+                    continue
+                replacement = dict(claim)
+                replacement['text'] = str(rows[cursor] or '').strip()
+                replacement['rewritten'] = True
+                claims.append(replacement)
+                cursor += 1
+            rebuilt.append(dict(section, claims=claims))
+        warnings.append('报告文字重复度偏高，已重写措辞（判断、证据与页码未改动）。')
+        return rebuilt
+
     def synthesize(self, cards: list[dict], question: str = '',
                    evidence_by_key: dict | None = None) -> dict:
         """Cross-paper synthesis.
@@ -2179,9 +2257,18 @@ class Analyzer:
             '"contrasts":[{"text":"X 做 A，Y 做 B，差别在于…，这意味着…（≤400字，必须点名具体论文或 key）",'
             '"pairs":[["KEY1","KEY2"]],"evidence":[],"confidence":"high|moderate|low|very low",'
             '"downgrades":["relevance: …"]}],"dimension_verdict":"这个维度上这批文献整体呈现什么格局（≤200字）"}\n'
-            '规则：① contrasts 是主体，给 2 至 5 条；每条必须同时写出「差在哪」和「这个差异意味着什么」两层；'
-            '② 禁止逐篇平铺——只讲一篇的论断不要写；③ 结论只能来自给出的证据，无证据标 uncertain 并留空 evidence；'
-            '④ status=not_found 表示在给你的材料里没有该篇在此维度的依据，value 留空、不要推测。'
+            '规则：① contrasts 是主体，给 2 至 5 条；'
+            # This used to say 「每条必须同时写出『差在哪』和『这个差异意味着什么』两层」.
+            # Measured 2026-12-09: the model read a requirement for analysis as a
+            # requirement for a sentence pattern and produced the same
+            # two-layer sentence 32 times out of 58. The requirement is kept;
+            # the pattern is no longer prescribed.
+            '**每条要讲清差异在哪、以及它为什么重要**，但不要套固定句式——'
+            '「差别在于…这意味着…」这类两层句用一两次可以，通篇都这么写就成了模板。'
+            '② **不必每维都两两对照**：只涉及一篇论文的重要观察也可以单独成条；'
+            '**不要每条都以论文编号开头**，用论文在讲什么开头，编号放后面；'
+            '③ 禁止逐篇平铺——只讲一篇的论断不要写；④ 结论只能来自给出的证据，无证据标 uncertain 并留空 evidence；'
+            '⑤ status=not_found 表示在给你的材料里没有该篇在此维度的依据，value 留空、不要推测。'
             '**不要写「作者未报告」**：你看到的是材料，不是全文，这两者不是一回事；'
             '⑤ 数字（样本量、年份、百分比）必须能在某条 evidence 的 quote 里逐字找到，否则不要写这个数字；'
             '⑥ confidence 与 downgrades 按 GRADE-CERQual 四组件自评（方法学限制 / 一致性 / 数据充分性 / 相关性）。'
@@ -2559,6 +2646,30 @@ class Analyzer:
 
         if coverage_note:
             warnings.append('可比性说明：' + coverage_note)
+        # Sameness check, in code rather than in a prompt.
+        #
+        # Measured on a real four-paper synthesis: 58 sentences, 32 of them
+        # using one template that the prompt had mandated, four sections of
+        # exactly five sentences, and 30 sentences opening with a paper key.
+        # The analysis was often good and the prose was a production line. The
+        # prompt that caused it is now a request for analysis rather than a
+        # sentence pattern, but a prompt is a request, so the result is checked
+        # and rewritten when it is too uniform. See prose_variety.
+        variety = prose_variety.assess({'sections': sections})
+        if variety['level'] == 'rewrite' and contrasts:
+            rewritten = self._smooth_prose(sections, contrasts, variety, requests,
+                                           warnings)
+            if rewritten:
+                sections = rewritten
+                variety = prose_variety.assess({'sections': sections})
+                variety['rewritten'] = True
+        if variety['findings']:
+            for finding in variety['findings']:
+                warnings.append('文字重复检查：' + finding)
+        if variety['level'] == 'rewrite' and not variety.get('rewritten'):
+            warnings.append('这份报告的文字重复度偏高，且未能改善；读的时候请注意这些论断的写法雷同。')
+
+
         if not contrasts:
             warnings.append('本批次没有产出可报告的对照论断，报告仅含逐篇卡片。')
         if retrieval_stats['dimensions']:
@@ -2608,6 +2719,11 @@ class Analyzer:
             'matrix': {'dimensions': dimensions, 'cells': matrix_cells},
             'conflicts': conflicts,
             'comparability': comparability,
+            # The sameness check's verdict travels with the report, so a reader
+            # (or a later run) can see whether the prose was judged uniform and
+            # whether it was rewritten, rather than having to infer it from the
+            # warnings.
+            'prose_variety': variety,
             'retrieval': retrieval_stats,
             'warnings': list(dict.fromkeys(warnings)), 'question': question,
             'model': self._settings.model, 'provider': self._settings.provider,

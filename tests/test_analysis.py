@@ -432,6 +432,10 @@ def staged_handler(calls, *, assert_budget=True):
             assert sum(len(m['content']) for m in payload['messages']) <= MAX_INPUT_CHARS
         if '哪些之间可以比较' in task:
             return response(comparability_response())
+        if '写法太整齐' in task:
+            # The rewrite stage: return one rewritten sentence per input.
+            return response({'claims': [('重写后：' + str(row.get('text') or ''))[:400]
+                                        for row in data.get('claims') or []]})
         if 'papers' in data and 'contrasts' not in data and 'dimension' not in data and 'slices' not in data:
             return response(schema_response())
         if 'dimension' in data:
@@ -450,8 +454,11 @@ def test_synthesis_discovers_dimensions_and_keeps_original_cards(settings):
     calls = []
     result = analyzer(staged_handler(calls)).synthesize(cards, 'Where do these methods differ?')
     # Comparability, one schema call, one per dimension, then triage and
-    # argument.
-    assert len(calls) == 5, [json.loads(c['messages'][1]['content']).keys() for c in calls]
+    # argument — plus the sameness rewrite, which this fixture triggers because
+    # its canned contrasts really are repetitive.
+    assert len(calls) == 6, [json.loads(c['messages'][1]['content']).keys() for c in calls]
+    # The rewrite is a separate stage and is recorded as such.
+    assert any(row['stage'] == 'synth:smooth' for row in result['audit']['requests'])
     assert result['cards'] == cards
     assert len(result['source_keys']) == 6
     assert result['kind'] == 'batch'
