@@ -66,7 +66,10 @@ BATCH_PLAN_TASK = (
     '适用边界（表面矛盾是否来自不同情境）、知识缺口（哪些问题仍无充分解释）。'
     '**这些不是分类体系**，你可以提出别的方式，也可以组合使用。\n\n'
     '**然后逐段规划**：purpose（这一段完成什么论述任务）、claims（用哪些论断 id）、'
-    'after（与上段的关系）、ends_with（推进到哪）。\n\n'
+    'after（与上段的关系）、ends_with（推进到哪）。\n'
+    'claims 只能从给你的论断 id 里选。注意 claims_not_citable 这个数：'
+    '有这么多条论断因为没有通过逐字核验而不可引用，它们不在列表里。'
+    '不要为它们留位置，也不要猜它们说了什么。\n\n'
     '**重要约束**：\n'
     '① **不可比的篇目不得放在同一段里比较**。可比性结论是硬约束：'
     '被判 not_comparable 的配对只能出现在说明"为什么不可比"的段落里。\n'
@@ -207,28 +210,65 @@ def plan_data_batch(cards: list, comparability: object, dimensions: list,
                                narrative_plan.structure_summary(card, limit=5)],
         })
 
-    claims = []
+    # Claims are taken round-robin across papers, not paper by paper.
+    #
+    # Measured 2026-12-10 on a three-paper synthesis: filling the budget in card
+    # order gave the first two papers 54 of 60 slots and left the third with 6 of
+    # its 26 claims. The planner, unable to find anything usable for that paper,
+    # invented a claim id for it, the plan failed validation, and the whole
+    # report fell back to the claim list. A cross-paper plan needs *every* paper
+    # represented, so the budget is spent in turns. Within a paper the order is
+    # unchanged: a paper that runs out simply stops taking turns.
+    # A `source` claim with no verified quotation cannot be cited by prose — the
+    # verifier rejects it — so it is not offered. Measured 2026-12-10 on a
+    # three-paper synthesis: the planner assigned three such claims to one beat,
+    # and that paragraph was the one paragraph thrown away. The single-paper
+    # planner already withheld these; the batch planner did not, so the batch
+    # plan could be guaranteed to fail before it was written.
+    #
+    # They are counted per paper rather than silently dropped, so the planner
+    # knows material exists but is unavailable instead of believing the paper had
+    # less in it than it did.
+    tables = []
+    withheld: dict[str, int] = {}
     for card in cards or []:
         if not isinstance(card, dict):
             continue
         keys = card.get('source_keys') or []
         key = str(keys[0]) if keys else ''
+        rows = []
+        unavailable = 0
         for claim_id, claim in narrative_plan.claims_by_id(card).items():
-            if len(claims) >= limit_claims:
-                break
             evidence = [ev for ev in (claim.get('evidence') or [])
                         if isinstance(ev, dict) and ev.get('verified')]
-            claims.append({
+            if claim.get('kind') == 'source' and not evidence:
+                unavailable += 1
+                continue
+            rows.append({
                 'id': '%s:%s' % (key, claim_id),
                 'paper': key,
                 'kind': claim.get('kind'),
                 'text': str(claim.get('text') or '')[:260],
                 'has_verified_evidence': bool(evidence),
             })
+        if unavailable:
+            withheld[key] = unavailable
+        tables.append(rows)
+
+    claims: list[dict] = []
+    for depth in range(max((len(rows) for rows in tables), default=0)):
+        for rows in tables:
+            if len(claims) >= limit_claims:
+                break
+            if depth < len(rows):
+                claims.append(rows[depth])
+        if len(claims) >= limit_claims:
+            break
 
     payload = {
         'papers': papers,
         'claims': claims,
+        'claims_not_citable': withheld,
         'comparability': _comparability_digest(comparability),
         'dimensions': [str(d)[:80] for d in (dimensions or [])[:8]],
         'conflicts': _conflicts_digest(conflicts),

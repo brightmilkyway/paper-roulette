@@ -221,27 +221,127 @@ def _claim_home(cards: list, sections: list) -> dict:
     return home
 
 
+def _paragraph_claims(cards: list, refs: list) -> list:
+    """The claim objects a paragraph cites, keyed by the id the writer used."""
+    wanted = {str(ref) for ref in refs or []}
+    out = []
+    for card in cards or []:
+        if not isinstance(card, dict):
+            continue
+        keys = card.get('source_keys') or []
+        paper = str(keys[0]) if keys else ''
+        for claim_id, claim in narrative_plan.claims_by_id(card).items():
+            full = '%s:%s' % (paper, claim_id)
+            if full in wanted:
+                row = dict(claim)
+                # The id travels with the claim so the reader can expand a
+                # paragraph and see exactly the claims it rests on. Without it
+                # the view can only match positionally, which is meaningless
+                # once ids are namespaced by paper.
+                row['id'] = full
+                out.append(row)
+    return out
+
+
+def _beat_heading(purpose: str, limit: int = 30) -> str:
+    """A short heading from a beat's purpose, cut at a boundary a reader accepts.
+
+    Cutting at a character count produced headings like
+    「确立报告的问题不是「谁对谁错」，而是三篇各自把「计算能否建立」 — a sentence
+    chopped mid-clause. A heading may be shorter than the purpose; it may not be
+    a fragment. So the cut falls on a clause boundary when one is nearby, and
+    only otherwise on a character count.
+    """
+    text = re.sub(r'\s+', ' ', str(purpose or '')).strip()
+    if len(text) <= limit:
+        return text
+    window = text[:limit + 12]
+    for mark in ('。', '；', '，', '：'):
+        cut = window.rfind(mark)
+        if cut >= 8:
+            return window[:cut]
+    return text[:limit]
+
+
+def narrative_sections(plan: dict, paragraphs: list, cards: list,
+                       truncate: int = 30) -> list:
+    """Sections carrying the argument, one per planned beat.
+
+    A cross-paper report's paragraphs cannot be placed into the dimension
+    sections, because those sections hold *contrast* claims inferred across
+    papers while a paragraph's refs point at claims belonging to individual
+    papers. There is no honest answer to "which dimension is this paragraph in",
+    and the previous attempt produced one anyway: it mapped each paper's claims
+    onto dimensions by `cursor % len(sections)`, an arithmetic accident that put
+    `DA2019:s5.c2` under 「证据缺口与待解问题」 when its own paper's section 5 is
+    about Vierthaler's PCA. The heading then described something the paragraph
+    was not about.
+
+    So the argument gets its own sections, named for what each part does — the
+    plan already said what that is. The dimension sections stay below as the
+    evidence base, which is what they actually are.
+    """
+    if not isinstance(plan, dict) or not isinstance(paragraphs, list):
+        return []
+    by_beat: dict[str, list] = {}
+    for paragraph in paragraphs:
+        if not isinstance(paragraph, dict):
+            continue
+        by_beat.setdefault(str(paragraph.get('beat') or ''), []).append(paragraph)
+
+    out = []
+    for index, beat in enumerate(plan.get('beats') or [], 1):
+        if not isinstance(beat, dict):
+            continue
+        rows = by_beat.get(str(beat.get('id') or ''))
+        if not rows:
+            continue
+        purpose = re.sub(r'\s+', ' ', str(beat.get('purpose') or '')).strip()
+        heading = _beat_heading(purpose, truncate) if purpose else '第 %d 段' % index
+        body = []
+        claimed: list = []
+        for paragraph in rows:
+            refs = [str(ref) for ref in (paragraph.get('claim_refs') or [])]
+            body.append({'text': str(paragraph.get('text') or '').strip(),
+                         'claim_refs': refs})
+            for claim in _paragraph_claims(cards, refs):
+                if claim['id'] not in {c['id'] for c in claimed}:
+                    claimed.append(claim)
+        out.append({'heading': heading, 'claims': claimed, 'paragraphs': body,
+                    'beat': str(beat.get('id') or '')})
+    return out
+
+
 def _attach_paragraphs_batch(sections: list, paragraphs: list,
-                             claim_home: dict | None = None) -> list:
-    """Place a cross-paper report's paragraphs.
+                             claim_home: dict | None = None, cards: list | None = None,
+                             plan: dict | None = None) -> list:
+    """Assemble a cross-paper report: the argument first, the evidence below it.
 
-    Different from the single-paper version in one way that matters: a batch
-    paragraph routinely draws on several papers, so its claims live in several
-    sections. Such a paragraph is placed in the section holding the *most* of
-    its claims rather than the first one, because in a comparison the section
-    that shares most of the evidence is the one whose question it is answering.
+    When a plan is supplied the paragraphs become their own sections, named for
+    the job each part of the argument does (see `narrative_sections`). The
+    dimension sections follow unchanged, so every sentence is still traceable to
+    the comparisons and quotes behind it.
 
-    If no section holds any of its claims, the paragraph is dropped: the
-    verifier should have caught that, and placing it arbitrarily would break the
-    link between prose and evidence that the whole layer is built to keep.
+    Without a plan — an older report, or a caller that has not re-planned — the
+    previous placement is used, because something has to be chosen and the
+    caller passing a `claim_home` map expects it honoured.
+    """
+    if plan and isinstance(plan.get('beats'), list) and plan['beats']:
+        argument = narrative_sections(plan, paragraphs, cards or [])
+        if argument:
+            return argument + list(sections or [])
+    return _attach_by_home(sections, paragraphs, claim_home)
 
-    `claim_home` is the authoritative map from a namespaced claim id
-    (`paper:sN.cM`) to its section index, built by the caller from the same
-    table the writer was given. It has to be passed in rather than re-derived
-    here: measured on a real four-paper synthesis, most batch claims are
-    inferences with no evidence at all, so a version that reconstructed the map
-    from `evidence[].key` could place only the few claims that had citations and
-    dropped every paragraph that rested on an inference.
+
+def _attach_by_home(sections: list, paragraphs: list,
+                    claim_home: dict | None = None) -> list:
+    """Place a cross-paper report's paragraphs into the section holding their claims.
+
+    Used only when no plan is available. `claim_home` is the map from a
+    namespaced claim id (`paper:sN.cM`) to a section index; it has to be passed
+    in rather than re-derived here because most batch claims are inferences with
+    no evidence at all, so reconstructing it from `evidence[].key` would drop
+    every paragraph that rested on an inference.
     """
     if not isinstance(sections, list) or not isinstance(paragraphs, list):
         return sections
@@ -2286,8 +2386,14 @@ class Analyzer:
         check = narrative_plan.validate(plan, claim_ids)
         plan['warnings'].extend(check['warnings'])
         if not check['ok']:
+            # A plan is not discarded over one unusable beat. What survives is
+            # kept and the removals are reported; only a plan with nothing left
+            # falls back to the claim list.
+            plan = narrative_plan.salvage(plan, claim_ids)
             plan['warnings'].extend(check['problems'])
-            plan['beats'] = []
+            plan['warnings'].extend(narrative_plan.validate(plan, claim_ids)['problems'])
+            if not plan.get('beats'):
+                plan['warnings'].append('论述规划没有任何可用的段落，本次按论断列表呈现。')
         return plan
 
     def plan_narrative_batch(self, cards: list[dict], comparability: object,
@@ -2324,8 +2430,12 @@ class Analyzer:
         check = narrative_plan.validate(plan, known)
         plan['warnings'].extend(check['warnings'])
         if not check['ok']:
+            # Salvage rather than discard: one unknown id must not cost the
+            # reader the whole report. See `narrative_plan.salvage`.
+            plan = narrative_plan.salvage(plan, known)
             plan['warnings'].extend(check['problems'])
-            plan['beats'] = []
+            if not plan.get('beats'):
+                plan['warnings'].append('论述规划没有任何可用的段落，本次按论断列表呈现。')
         return plan
 
     def write_narrative(self, plan: dict, claims: dict,
@@ -2407,8 +2517,10 @@ class Analyzer:
         check = narrative_plan.validate(plan, known)
         plan['warnings'].extend(check['warnings'])
         if not check['ok']:
+            plan = narrative_plan.salvage(plan, known)
             plan['warnings'].extend(check['problems'])
-            plan['beats'] = []
+            if not plan.get('beats'):
+                plan['warnings'].append('重新规划没有产生可用的段落。')
         return plan
 
     def _narrative_for_batch(self, cards: list, comparability: object,
@@ -3215,8 +3327,15 @@ class Analyzer:
             cards, comparability, dimensions, conflicts, sections, requests,
             warnings)
         if narrative.get('paragraphs'):
-            sections = _attach_paragraphs_batch(
-                sections, narrative['paragraphs'], narrative.get('home'))
+            # The argument becomes its own sections, named for what each part
+            # does; the dimension sections follow as the evidence base. Placing
+            # paragraphs *into* the dimension sections was tried and produced
+            # headings that described something the paragraph was not about —
+            # see `narrative_sections`.
+            argument = narrative_sections(
+                narrative.get('plan') or {}, narrative['paragraphs'], cards)
+            if argument:
+                sections = argument + sections
             warnings.append('本次报告按论述组织呈现；每段可展开查看它依据的论断与原文证据。')
             # Second layer: the organisation, not the wording. The surface check
             # above catches a repeated sentence; this catches a report that

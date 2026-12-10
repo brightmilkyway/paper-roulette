@@ -107,6 +107,73 @@ def test_the_prompt_carries_what_each_profile_is_not_only_what_it_is():
     assert '是什么' in CLASSIFY_TASK and '不是什么' in CLASSIFY_TASK
 
 
+# --- salvaging a broken plan ------------------------------------------------
+#
+# Measured 2026-12-10: on a three-paper synthesis one beat cited a claim id that
+# did not exist. The whole plan was discarded and a report with a workable plan
+# for six of its seven beats was published as a flat claim list — the exact
+# outcome the narrative layer exists to prevent. Validation still reports the
+# plan as unusable; the response to that is now to repair it, not to drop it.
+
+def test_one_bad_reference_does_not_cost_the_whole_plan():
+    good = beat('b1', claims=('s1.c1',))
+    bad = beat('b2', claims=('s1.c9',))
+    result = np.salvage(plan_with(good, bad), ['s1.c1', 's1.c2'])
+    assert [b['id'] for b in result['beats']] == ['b1']
+    assert any('无法使用' in w for w in result['warnings'])
+
+
+def test_salvage_keeps_the_good_references_of_a_partly_bad_beat():
+    """A beat citing one real and one invented claim keeps the real one.
+
+    Dropping the beat outright would discard prose that is grounded.
+    """
+    partial = beat('b1', claims=('s1.c1', 's1.c9'))
+    result = np.salvage(plan_with(partial), ['s1.c1'])
+    assert [b['id'] for b in result['beats']] == ['b1']
+    assert result['beats'][0]['claims'] == ['s1.c1']
+
+
+def test_salvage_drops_a_beat_that_has_nothing_left():
+    result = np.salvage(plan_with(beat('b1', claims=('s1.c9',))), ['s1.c1'])
+    assert result['beats'] == []
+
+
+def test_a_beat_without_a_purpose_is_dropped_even_if_it_has_claims():
+    result = np.salvage(plan_with(beat('b1', purpose='')), ['s1.c1'])
+    assert result['beats'] == []
+
+
+def test_duplicate_ids_are_renamed_rather_than_dropped():
+    """The beat is still usable; only the identifier collided."""
+    result = np.salvage(plan_with(beat('b1'), beat('b1')), ['s1.c1'])
+    assert len(result['beats']) == 2
+    assert len({b['id'] for b in result['beats']}) == 2
+
+
+def test_salvage_of_an_empty_plan_stays_empty_and_says_so():
+    result = np.salvage(np.empty_plan(), [])
+    assert result['beats'] == []
+    assert result['warnings']
+
+
+def test_a_salvaged_plan_passes_validation_on_what_remains():
+    """The repair has to produce something writable, not merely fewer things."""
+    plan = plan_with(beat('b1', claims=('s1.c1',)), beat('b2', claims=('s1.c9',)))
+    repaired = np.salvage(plan, ['s1.c1'])
+    assert np.validate(repaired, ['s1.c1'])['ok'] is True
+
+
+def test_the_planner_salvages_instead_of_clearing_beats():
+    """Pinned at the call site: clearing `beats` is the defect, not a detail."""
+    from paper_roulette.analysis import Analyzer
+    for method in (Analyzer.plan_narrative, Analyzer.plan_narrative_batch,
+                   Analyzer.replan_narrative_batch):
+        source = inspect.getsource(method)
+        assert "plan['beats'] = []" not in source, method.__name__
+        assert 'salvage' in source, method.__name__
+
+
 # --- claim ids --------------------------------------------------------------
 
 def test_claim_ids_are_positional_and_stable():

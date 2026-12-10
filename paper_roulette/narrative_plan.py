@@ -214,6 +214,89 @@ def validate(plan: object, claim_ids: object = None) -> dict:
     return result
 
 
+def salvage(plan: object, claim_ids: object = None) -> dict:
+    """Drop the beats that cannot be written from, keep the rest.
+
+    `validate()` answers "is this plan usable as a whole". That is the right
+    question for a single paper, where a broken beat usually means the plan
+    itself is confused. It is the wrong question for the *response* to a broken
+    plan: discarding every beat turns one bad reference into no report at all,
+    and the reader gets the claim list — the exact outcome this layer exists to
+    prevent.
+
+    Measured 2026-12-10 on a three-paper synthesis: one beat cited a claim id
+    that did not exist, the entire plan was dropped, and a report that had a
+    workable plan for six of its seven beats was published as a flat claim list.
+
+    So the repairs here are the ones that do not require writing new analysis:
+
+    * a beat citing an unknown claim loses that reference; if nothing is left,
+      the beat goes;
+    * a beat with no purpose goes, because a paragraph with no job is a heading;
+    * a beat with no claims left goes;
+    * duplicate ids are renamed rather than dropped — the beat is still usable.
+
+    A plan where nothing survives comes back with no beats, which the callers
+    already treat as "no narrative available". The removals are reported in
+    `warnings` so a salvaged plan is never mistaken for a clean one.
+    """
+    source = dict(plan) if isinstance(plan, dict) else empty_plan()
+    beats = source.get('beats')
+    if not isinstance(beats, list):
+        source['beats'] = []
+        source['warnings'] = list(source.get('warnings') or []) + ['计划里没有可用的论述单元。']
+        return source
+
+    known = set(claim_ids) if claim_ids is not None else None
+    kept: list[dict] = []
+    dropped_claims = 0
+    dropped_beats = 0
+    seen_ids: set[str] = set()
+
+    for index, beat in enumerate(beats, 1):
+        if not isinstance(beat, dict):
+            dropped_beats += 1
+            continue
+        repair = dict(beat)
+        if not _text(repair.get('purpose'), 300):
+            dropped_beats += 1
+            continue
+
+        refs = []
+        for ref in repair.get('claims') or []:
+            key = _text(ref, 80)
+            if not key:
+                continue
+            if known is not None and key not in known:
+                dropped_claims += 1
+                continue
+            refs.append(key)
+        if not refs:
+            dropped_beats += 1
+            continue
+        repair['claims'] = refs
+
+        beat_id = _text(repair.get('id'), 40) or 'b%d' % index
+        if beat_id in seen_ids:
+            beat_id = '%s_%d' % (beat_id, index)
+        seen_ids.add(beat_id)
+        repair['id'] = beat_id
+        kept.append(repair)
+
+    source['beats'] = kept
+    warnings = list(source.get('warnings') or [])
+    if dropped_beats or dropped_claims:
+        warnings.append(
+            '论述规划有 %d 段、%d 处论断引用无法使用，已略去后继续；'
+            '略去的部分不在报告中出现。' % (dropped_beats, dropped_claims))
+    if not kept:
+        # Say why there is nothing, rather than returning an empty plan that
+        # reads the same as a plan that was never attempted.
+        warnings.append('论述规划没有任何可用的段落，本次按论断列表呈现。')
+    source['warnings'] = warnings
+    return source
+
+
 def claim_ids_of(card: object) -> list[str]:
     """Every claim id in a report, in order.
 

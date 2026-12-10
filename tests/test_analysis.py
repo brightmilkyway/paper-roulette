@@ -523,10 +523,18 @@ def test_synthesis_discovers_dimensions_and_keeps_original_cards(settings):
     assert len(result['source_keys']) == 6
     assert result['kind'] == 'batch'
     assert result['dimensions'] == ['操作化方式']
-    assert result['sections'][0]['heading'] == '操作化方式'
+    # The argument leads, named for what each planned part does; the discovered
+    # dimension follows as the evidence base. Measured 2026-12-10: placing the
+    # paragraphs *inside* the dimension section gave them a heading that
+    # described something they were not about, because a cross-paper paragraph
+    # cites claims from several papers and has no single dimension.
+    headings = [s['heading'] for s in result['sections']]
+    assert headings[0] == 'state the axis of comparison', headings
+    assert '操作化方式' in headings
     # The discovered dimension replaces the old fixed heading list.
-    assert '整体概览' not in [s['heading'] for s in result['sections']]
-    assert result['sections'][0]['claims'][0]['kind'] == 'inference'
+    assert '整体概览' not in headings
+    dimension = next(s for s in result['sections'] if s['heading'] == '操作化方式')
+    assert dimension['claims'][0]['kind'] == 'inference'
     assert result['matrix']['cells'][0]['key'] == 'A'
 
 

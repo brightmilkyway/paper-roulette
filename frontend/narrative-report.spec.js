@@ -113,6 +113,45 @@ test('段落与论断之间保持显式关联，不是另写一份文本', async
   expect(refs).toContain('依据 2 条论断');
 });
 
+test('跨文献报告里，带论文前缀的论断引用也能展开', async ({ page }) => {
+  // Ids in a cross-paper report are namespaced by paper (`KEY:s1.c1`). The view
+  // used to match refs positionally (`s{index+1}.c{k+1}`), which never equals a
+  // namespaced id, so every cross-paper paragraph expanded to nothing and the
+  // reader lost the way to check it. The claim carries its own id now.
+  await page.addInitScript(() => {
+    window.__batch = {
+      title: '多文献横向比较', kind: 'batch', coverage: 'mixed', model: 't',
+      warnings: [],
+      sections: [{
+        heading: '三篇并不回答同一个问题',
+        paragraphs: [{
+          text: '三篇文献摆在同一个议题下，却并不回答同一个问题，这一点决定了后面的比较',
+          claim_refs: ['P1:s1.c1', 'P2:s1.c1'],
+        }],
+        claims: [
+          { id: 'P1:s1.c1', text: '甲篇的批判对象被限定在经验层面。',
+            kind: 'inference', evidence: [] },
+          { id: 'P2:s1.c1', text: '乙篇提出一套简单但稳健的方法。',
+            kind: 'inference', evidence: [] },
+        ],
+      }],
+    };
+  });
+  await page.goto('/');
+  await page.evaluate(() => {
+    const host = document.createElement('div');
+    host.id = 'report-host';
+    document.body.appendChild(host);
+    host.innerHTML = reportView(window.__batch, '', false);
+  });
+  const block = page.locator('details.para-block').first();
+  await expect(block).toHaveCount(1);
+  await block.locator('summary').click();
+  await expect(block.locator('.claim')).toHaveCount(2);
+  await expect(block).toContainText('甲篇的批判对象被限定在经验层面');
+  await expect(block).toContainText('乙篇提出一套简单但稳健的方法');
+});
+
 test('旧报告没有段落字段时照常显示论断', async ({ page }) => {
   await page.addInitScript(() => {
     window.__legacy = {

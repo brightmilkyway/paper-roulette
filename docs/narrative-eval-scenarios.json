@@ -3,6 +3,7 @@
   "note": "Narrative layer comparison material. Six scenarios, one or more papers each, chosen so that a report has a *different job* in each. This is not the accuracy corpus (docs/evaluation-corpus.json) — that one asks whether the analysis is right; this one asks whether the report is readable and whether it argues. The two are deliberately separate because a paper can be analysed correctly and written up badly, and conflating them would let a good score on one hide a bad score on the other.",
   "rules": {
     "licences": "Every paper must carry a licence that permits commercial use and adaptation: CC BY, CC BY-SA, CC0, or public domain. NonCommercial and NoDerivatives are excluded. The licence is read per paper from its own landing page, never assumed from the venue or the category — measured 2026-12-09, arXiv licences are chosen by each submitter and the Atom API does not expose the field at all.",
+    "licence_verification_2026_12_10": "The six JCLS papers added on 2026-12-10 were each checked twice: the `License CC BY 4.0` line printed on page 1 of the PDF itself, and the `creativecommons.org/licenses/by` link on the article landing page. DOAJ's API for the journal also reports NC=false, ND=false for all of them. Recording the method matters because a venue-wide licence claim is exactly the assumption this file forbids.",
     "no_cherry_picking": "Papers are chosen for the shape of the task, not for how well the tool handles them. A scenario the tool fails is more informative than one it passes, so failures stay in the set and are reported.",
     "baseline": "Every scenario is generated twice with the same model and settings: once through the claim-list path (the pre-narrative baseline, preserved as `_smooth_prose` output) and once through the narrative path. Both outputs are kept.",
     "what_this_cannot_show": "These scenarios cannot establish accuracy or F1 — that needs a human-labelled baseline which does not exist. They can show whether a report reads as an argument, and whether its claims still check out."
@@ -23,25 +24,34 @@
       "id": "single_theoretical",
       "label": "单篇理论性论文",
       "job": "重建概念与论证，不强行套「背景—方法—结果」",
-      "papers": [],
-      "status": "needed",
-      "why_this_paper": "现有四篇里没有纯理论建构论文。SEIR 那篇虽有理论成分，但以推导为主，不能代替。需要一篇以概念区分或框架提出为主、没有数据的方法论/理论文章。"
+      "papers": ["jcls-4739"],
+      "licence": "CC BY 4.0",
+      "licence_source": "https://jcls.io/article/id/4739/",
+      "status": "in-corpus",
+      "added": "2026-12-10",
+      "why_this_paper": "论文提出的是**形式定义**（grace 作为形式转折点：认识论断裂 + 行动备选项的可视化），再把这个定义操作化为可计算检测，属于「概念建构→操作化」而非常规实证。原文没有任何样本量与统计检验可供报告，正是这一场景要压的材料。核对许可：JCLS 每篇 PDF 首页印有 `License CC BY 4.0`，落地页亦为 creativecommons.org/licenses/by/4.0。"
     },
     {
       "id": "multi_agreeing",
       "label": "多篇结论一致的论文",
       "job": "把不同来源汇成一个判断，不逐篇介绍",
-      "papers": [],
-      "status": "needed",
-      "why_this_paper": "现有四篇分属四个学科，没有两篇结论一致。这一场景要测的是「证据汇合」——几篇从不同角度支持同一判断时，报告应当综合而不是轮流复述。缺这一场景，就测不出报告在**没有分歧**时会不会硬凑分歧。"
+      "papers": ["jcls-3582", "jcls-4755"],
+      "licence": "CC BY 4.0",
+      "licence_source": "https://jcls.io/article/id/3582/ ; https://jcls.io/article/id/4755/",
+      "status": "in-corpus",
+      "added": "2026-12-10",
+      "why_this_paper": "两篇从不同入口得到同一个判断：低维、可解释的特征比高维表示更贴近文学史问题。jcls-3582 用句子层面的风格特征做匈牙利小说史分期，jcls-4755 用「from A to B」诗体套语的命名实体地理分布做经验范围描述——方法不同、语料不同，但都主张可解释的低维信号承载文学史判断。这一场景测的是**没有分歧时会不会硬凑分歧**，以及证据汇合是否能写成一段而不是两段介绍。"
     },
     {
       "id": "multi_conflicting",
       "label": "多篇结论相互冲突的论文",
       "job": "把冲突放在正确层次，不把视角差异写成事实矛盾",
-      "papers": [],
-      "status": "needed",
-      "why_this_paper": "同上，现有四篇没有真冲突。这一场景测的是裁决是否落在 `genuine_disagreement` 而不是 `different_perspectives`，以及报告有没有把不同结论并列成对立。"
+      "papers": ["jcls-4754", "jcls-91"],
+      "licence": "CC BY 4.0",
+      "licence_source": "https://jcls.io/article/id/4754/ ; https://jcls.io/article/id/91/",
+      "status": "in-corpus",
+      "added": "2026-12-10",
+      "why_this_paper": "表面上是同一问题的相反结论：jcls-4754 报告在控制字符 n-gram 基线之后，嵌入表示的优势collapse 到接近随机水平，因而质疑把嵌入当作作者归属的默认工具；jcls-91 则论证主题模型应当从探索性工具转向假设检验工具，即计算表示可以被赋予可检验的地位。两者并非对同一命题投相反的票——冲突落在**「计算表示在什么条件下才算证据」这一层次**，正适合检验裁决是否落在 genuine_disagreement 而不是 different_perspectives。"
     },
     {
       "id": "multi_incomparable",

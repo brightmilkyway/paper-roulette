@@ -833,19 +833,32 @@ function sectionView(section,index){
   if(!paragraphs.length){
     return `<section class="report-section">${heading}${claims.map(claimBlock).join('')}</section>`;
   }
+  // Which claims a paragraph rests on. A claim carries its own id when the
+  // paragraph was written against a plan (cross-paper reports namespace it by
+  // paper, `KEY:s1.c1`), and positional ids are the fallback for a report whose
+  // claims predate that. Matching only positionally meant every cross-paper
+  // paragraph expanded to nothing, because `s1.c1` never equals `KEY:s1.c1`.
+  const byId=new Map(claims.filter(c=>c&&c.id).map(c=>[String(c.id),c]));
+  const positional=(refs,ci)=>{
+    for(const ref of refs){
+      const m=/^s(\d+)\.c(\d+)$/.exec(String(ref));
+      if(m&&Number(m[1])===index+1&&Number(m[2])===ci+1)return true;
+    }
+    return false;
+  };
   const prose=paragraphs.map(p=>{
-    // Which claims this paragraph rests on, resolved to their text so the
-    // expansion shows the claim itself rather than a bare id.
     const refs=(p.claim_refs||[]);
-    const related=claims.filter((_,ci)=>refs.includes('s'+(index+1)+'.c'+(ci+1)));
+    const related=claims.filter((c,ci)=>byId.size
+      ? refs.some(ref=>byId.get(String(ref))===c)
+      : positional(refs,ci));
     const body=esc(p.text);
     if(!related.length)return `<p class="para">${body}</p>`;
     return `<details class="para-block"><summary><span class="para">${body}</span>`
       +`<span class="para-refs">依据 ${related.length} 条论断 · 展开核查</span></summary>`
       +`<div class="para-claims">${related.map(claimBlock).join('')}</div></details>`;
   }).join('');
-  const all=`<details class="section-claims"><summary>本节全部论断（${claims.length} 条）</summary>`
-    +claims.map(claimBlock).join('')+`</details>`;
+  const all=claims.length?`<details class="section-claims"><summary>本节全部论断（${claims.length} 条）</summary>`
+    +claims.map(claimBlock).join('')+`</details>`:'';
   return `<section class="report-section">${heading}${prose}${all}</section>`;
 }
 
