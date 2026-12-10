@@ -1,0 +1,26 @@
+{
+  "single_empirical": {
+    "A": "claim-list",
+    "B": "paragraphs"
+  },
+  "single_theoretical": {
+    "A": "paragraphs",
+    "B": "claim-list"
+  },
+  "multi_agreeing": {
+    "A": "claim-list",
+    "B": "paragraphs"
+  },
+  "multi_conflicting": {
+    "A": "paragraphs",
+    "B": "claim-list"
+  },
+  "multi_incomparable": {
+    "A": "paragraphs",
+    "B": "claim-list"
+  },
+  "humanities_speculative": {
+    "A": "claim-list",
+    "B": "paragraphs"
+  }
+}
