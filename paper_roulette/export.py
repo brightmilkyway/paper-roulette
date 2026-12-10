@@ -74,6 +74,14 @@ def report_markdown(report):
             lines.extend(['提示：' + str(warning), ''])
         for section in value.get('sections', []):
             lines.extend(['#' * min(level + 1, 6) + ' ' + section.get('heading', ''), ''])
+            # Paragraphs first when they exist. The claims still follow, because
+            # an export a reader cannot check is worse than one that is longer:
+            # the point of the report is that every sentence can be traced back.
+            paragraphs = section.get('paragraphs') or []
+            for paragraph in paragraphs:
+                lines.extend([str(paragraph.get('text') or '').strip(), ''])
+            if paragraphs:
+                lines.extend(['<!-- 依据的论断 -->', ''])
             for claim in section.get('claims', []):
                 lines.extend(['[' + claim.get('kind', 'uncertain') + '] ' + claim.get('text', ''), ''])
                 for ev in claim.get('evidence', []):
@@ -99,6 +107,13 @@ def report_html_body(report):
             parts.append('<p class="warn">' + _e(warning) + '</p>')
         for section in value.get('sections', []):
             parts.append('<h2>' + _e(section.get('heading', '')) + '</h2>')
+            # Paragraphs first, claims after: the same order as the screen, so
+            # a pasted report reads the same way as the one in the app.
+            for paragraph in section.get('paragraphs') or []:
+                parts.append('<p class="para">'
+                             + _e(str(paragraph.get('text') or '').strip()) + '</p>')
+            if section.get('paragraphs'):
+                parts.append('<p class="meta">以下为依据的论断</p>')
             for claim in section.get('claims', []):
                 kind = claim.get('kind', 'uncertain')
                 parts.append('<p><span class="kind">' + _e(KIND_LABEL.get(kind, kind))

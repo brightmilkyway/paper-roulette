@@ -817,7 +817,39 @@ function comparabilityView(comparability){
   return `<details class="ledger graph"><summary>可比性${comparability.judged?'':'（未做判断）'}${pairs.length?` · ${pairs.length} 对不可比`:''}</summary>`+
     `${parts.length?`<p class="coverage">${parts.join(' · ')}</p>`:''}${rows}</details>`;
 }
-function reportView(value,reportId='',nested=false){const exportLink=reportId?`<a class="secondary" href="/api/reports/${esc(reportId)}/markdown" download>下载 Markdown</a>`:'';const htmlLink=reportId?`<a class="secondary" href="/api/reports/${esc(reportId)}/html" target="_blank" rel="noopener">复制到 OneNote</a>`:'';const copyBtn=reportId?`<button class="link-button" data-copy-report="${esc(reportId)}">复制到剪贴板</button>`:'';const attachBtn=reportId?`<button class="secondary" data-attach-report="${esc(reportId)}">保存到 Zotero</button>`:'';const sections=(value.sections||[]).map(section=>`<section class="report-section"><h3>${esc(section.heading)}</h3>${(section.claims||[]).map(claim=>`<div class="claim"><span class="claim-kind ${esc(claim.kind)}">${esc(({source:'原文陈述',inference:'AI 推断',uncertain:'待核'})[claim.kind]||'待核')}</span>${esc(claim.text)}${(claim.evidence||[]).map(ev=>`<blockquote class="evidence">${esc(ev.quote)}${/^[A-Z0-9]{8}$/.test(ev.key||'')?`<a href="zotero://select/library/items/${esc(ev.key)}">${esc(ev.key)} · ${ev.page?'PDF 物理页 '+esc(ev.page):'摘要'} ↗</a>`:`<small>${esc(ev.key)} · ${ev.page?'PDF 物理页 '+esc(ev.page):'摘要'}</small>`}</blockquote>`).join('')}</div>`).join('')}</section>`).join('');return `<div class="report-view ${nested?'':'box'}"><div class="report-heading"><h2>${esc(value.title||'探索报告')}</h2><span class="heading-actions">${exportLink}${htmlLink}${attachBtn}${copyBtn}</span></div><p class="coverage">材料范围：${esc(coverageName(value.coverage))} · ${esc(value.model||state.ai.model||'')}</p>${(value.warnings||[]).map(w=>`<p class="report-warning">${esc(w)}</p>`).join('')}${sections}${evaluationView(value.evaluation)}${graphView(value.argument_graph)}${comparabilityView(value.comparability)}${ledgerView(value.ledger)}${(value.dimensions||[]).length?`<p class="coverage">本次比较维度（由模型就这批文献提出，非固定模板）：${value.dimensions.map(d=>`<span class="badge">${esc(d)}</span>`).join('')}</p>`:''}${(value.cards||[]).map(c=>`<details><summary>逐篇速览 · ${esc(c.title||c.source_keys?.[0]||'论文')}</summary>${reportView(c,'',true)}</details>`).join('')}${(value.failures||[]).map(f=>`<p class="report-warning">${esc(f.key)}：${esc(f.error)}</p>`).join('')}${matrixView(value)}</div>`}
+function claimBlock(claim){return `<div class="claim"><span class="claim-kind ${esc(claim.kind)}">${esc(({source:'原文陈述',inference:'AI 推断',uncertain:'待核'})[claim.kind]||'待核')}</span>${esc(claim.text)}${(claim.evidence||[]).map(ev=>`<blockquote class="evidence">${esc(ev.quote)}${/^[A-Z0-9]{8}$/.test(ev.key||'')?`<a href="zotero://select/library/items/${esc(ev.key)}">${esc(ev.key)} · ${ev.page?'PDF 物理页 '+esc(ev.page):'摘要'} ↗</a>`:`<small>${esc(ev.key)} · ${ev.page?'PDF 物理页 '+esc(ev.page):'摘要'}</small>`}</blockquote>`).join('')}</div>`}
+
+/* A section reads as prose when it has paragraphs, and as claims when it does
+   not. Both forms show the same evidence: the paragraphs are the readable form
+   of the claims, not a separate account of them.
+
+   The claims stay collapsed underneath rather than hidden. Hiding them would
+   mean the reader gets fluent text with no way to check it, which is the
+   failure this layer exists to avoid, not to reintroduce. */
+function sectionView(section,index){
+  const paragraphs=section.paragraphs||[];
+  const claims=section.claims||[];
+  const heading=`<h3>${esc(section.heading)}</h3>`;
+  if(!paragraphs.length){
+    return `<section class="report-section">${heading}${claims.map(claimBlock).join('')}</section>`;
+  }
+  const prose=paragraphs.map(p=>{
+    // Which claims this paragraph rests on, resolved to their text so the
+    // expansion shows the claim itself rather than a bare id.
+    const refs=(p.claim_refs||[]);
+    const related=claims.filter((_,ci)=>refs.includes('s'+(index+1)+'.c'+(ci+1)));
+    const body=esc(p.text);
+    if(!related.length)return `<p class="para">${body}</p>`;
+    return `<details class="para-block"><summary><span class="para">${body}</span>`
+      +`<span class="para-refs">依据 ${related.length} 条论断 · 展开核查</span></summary>`
+      +`<div class="para-claims">${related.map(claimBlock).join('')}</div></details>`;
+  }).join('');
+  const all=`<details class="section-claims"><summary>本节全部论断（${claims.length} 条）</summary>`
+    +claims.map(claimBlock).join('')+`</details>`;
+  return `<section class="report-section">${heading}${prose}${all}</section>`;
+}
+
+function reportView(value,reportId='',nested=false){const exportLink=reportId?`<a class="secondary" href="/api/reports/${esc(reportId)}/markdown" download>下载 Markdown</a>`:'';const htmlLink=reportId?`<a class="secondary" href="/api/reports/${esc(reportId)}/html" target="_blank" rel="noopener">复制到 OneNote</a>`:'';const copyBtn=reportId?`<button class="link-button" data-copy-report="${esc(reportId)}">复制到剪贴板</button>`:'';const attachBtn=reportId?`<button class="secondary" data-attach-report="${esc(reportId)}">保存到 Zotero</button>`:'';const sections=(value.sections||[]).map((section,i)=>sectionView(section,i)).join('');return `<div class="report-view ${nested?'':'box'}"><div class="report-heading"><h2>${esc(value.title||'探索报告')}</h2><span class="heading-actions">${exportLink}${htmlLink}${attachBtn}${copyBtn}</span></div><p class="coverage">材料范围：${esc(coverageName(value.coverage))} · ${esc(value.model||state.ai.model||'')}</p>${(value.warnings||[]).map(w=>`<p class="report-warning">${esc(w)}</p>`).join('')}${sections}${evaluationView(value.evaluation)}${graphView(value.argument_graph)}${comparabilityView(value.comparability)}${ledgerView(value.ledger)}${(value.dimensions||[]).length?`<p class="coverage">本次比较维度（由模型就这批文献提出，非固定模板）：${value.dimensions.map(d=>`<span class="badge">${esc(d)}</span>`).join('')}</p>`:''}${(value.cards||[]).map(c=>`<details><summary>逐篇速览 · ${esc(c.title||c.source_keys?.[0]||'论文')}</summary>${reportView(c,'',true)}</details>`).join('')}${(value.failures||[]).map(f=>`<p class="report-warning">${esc(f.key)}：${esc(f.error)}</p>`).join('')}${matrixView(value)}</div>`}
 function matrixView(value){const m=value.matrix;if(!m||!m.dimensions||!m.cells||!m.cells.length)return '';const dims=m.dimensions.map(d=>d.name);const keys=[...new Set(m.cells.map(c=>c.key))];const head=`<tr><th>文献</th>${dims.map(d=>`<th>${esc(d)}</th>`).join('')}</tr>`;const rows=keys.map(k=>`<tr><th>${esc(k)}</th>${dims.map(d=>{const cell=m.cells.find(c=>c.key===k&&c.dimension===d);if(!cell)return '<td class="na">—</td>';if(!cell.value||cell.status==='no_evidence'||cell.status==='not_reported'||cell.status==='not_found'||cell.status==='source_incomplete'||cell.status==='not_applicable')return '<td class="na">该维无证据</td>';return `<td>${esc(cell.value||'')}</td>`}).join('')}</tr>`).join('');const defs=m.dimensions.map(d=>`<li><b>${esc(d.name)}</b>：${esc(d.definition||'')}${d.output_format?`（写法：${esc(d.output_format)}）`:''}</li>`).join('');return `<details class="matrix"><summary>比较矩阵（行=文献，列=维度；空格表示该篇在这一维上没有可用证据）</summary><p class="helper">读列不读行：同一列里才能看出差异。</p><table class="matrix-table">${head}${rows}</table><ul class="dim-defs">${defs}</ul></details>`}
 async function startAnalysis(body,jobTarget,reportTarget,owner){if(!$('#cloud-consent').checked)throw Error('请先确认将选中文本发送给当前 AI 服务。');const button=$('#analyze-paper')||$('#analyze-batch');if(button){if(button.disabled)throw Error('这个任务已经在进行中，请等待它完成。');button.disabled=true}try{const result=await api('/analyze',{...body,allow_cloud:true});const target=$(jobTarget);if(target)target.innerHTML=`<div class="job-bar"><span class="spinner"></span>任务已排队。报告与进度会自动保存。</div>`;notice('AI 任务已开始。你可以继续浏览，报告会保存在「我的发现」。');watchJob(result.job_id,jobTarget,reportTarget,owner);}finally{if(button)button.disabled=false}}
 function watchJob(id,jobTarget,reportTarget,owner,onDone){
