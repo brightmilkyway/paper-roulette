@@ -1,0 +1,271 @@
+"""Prompts and local assembly for the narrative layer.
+
+Kept apart from `analysis.py` so the planner and writer can be read on their
+own. The prompts here are the ones that decide what the report *is*; keeping
+them in a file that is only about that makes them easier to inspect and to
+change without touching the analysis engine.
+"""
+from __future__ import annotations
+
+from . import narrative_plan
+
+#: Planning a single paper.
+#:
+#: The instruction that matters is the last one. An earlier generation of
+#: prompts in this project said 「每条必须同时写出两层」 and got 32 identical
+#: sentences; the lesson was not that requirements are bad but that a
+#: requirement for a *shape* produces a shape and a requirement for a *job*
+#: produces prose. So this prompt asks what each paragraph has to accomplish and
+#: says nothing about how it should read.
+SINGLE_PLAN_TASK = (
+    '你要为一份论文阅读报告做**论述规划**。现在还没有写任何正文，你要决定这份报告怎么讲。\n\n'
+    '给你的是：这篇论文的论证步骤（由前一步从原文还原）、已经核实过的论断（带页码与引文）、'
+    '论断之间的关系（支持/反驳/修正/阐释等）、以及这套判据下的评价结果。\n\n'
+    '**先回答一个问题**：如果只能让读者记住一件事，这篇论文最值得记住的是什么？'
+    '把它写成 central_question（读者要带着什么问题读下去）与 thesis（这篇论文给出的回答）。'
+    '如果这篇论文没有单一论点（例如方法论文、综述），thesis 留空，并在 discourse_mode 里'
+    '说明它实际是什么类型的论述。\n\n'
+    '**然后决定段落**。每一段是一个论述单元，不是一个小节标题。规划时逐段回答：\n'
+    '· purpose：这一段要完成什么论述任务？说清"这一段负责让读者明白 X"。\n'
+    '· claims：这一段要用哪些论断？**只能从给你的论断 id 里选**，不能引入新论断。\n'
+    '  注意 claims_not_citable 这个数：有这么多条论断因为没有通过逐字核验而不可引用，'
+    '它们不在列表里。不要为它们留位置，也不要猜它们说了什么。\n'
+    '· after：这一段与上一段是什么关系（then/because/however/therefore/concretely/'
+    'concedes/returns，也可以自己定义并说明）。\n'
+    '· ends_with：写完之后，论述推进到哪一步？下一段从哪接上？\n\n'
+    '**重要约束**：\n'
+    '① **论述顺序必须跟随这篇论文自己的论证**，不要套「背景—理论—方法—结果—局限」。'
+    '理论性、人文、思辨类论文尤其如此：它们的推进方式可能与实证论文完全不同。\n'
+    '② 论文的论证步骤（argument_steps）是主要依据。如果步骤之间有跳跃或循环，'
+    '按论文实际的推进方式组织，不要替它理顺。\n'
+    '③ **不要为了段数整齐而拆段**。有的论证一段说得完，有的需要三段。\n'
+    '④ 论断之间已有的关系（relations）是段落内推进的依据：被支持的两条通常同段，'
+    '相互抵触的通常同段但中间有转折。\n'
+    '⑤ 评价结果（evaluation）里判为 partial 或不足的维度，应在某一段里被交代，'
+    '但**不要单独成段罗列所有评价维度**——那会退化成填表。\n'
+    '⑥ 不确定的地方写进 uncertainties，不要为了通顺而隐去。\n\n'
+    '只返回 JSON：{"central_question":"…","thesis":"…","discourse_mode":"…",'
+    '"beats":[{"id":"b1","purpose":"…","move":"…","claims":["s1.c1"],'
+    '"after":"then","ends_with":"…"}],"uncertainties":["…"],"limitations":["…"]}')
+
+#: Planning a cross-paper report.
+BATCH_PLAN_TASK = (
+    '你要为一份**跨文献比较报告**做论述规划。现在还没有写任何正文。\n\n'
+    '给你的材料已经包含了前几步的判断：可比性结论（哪些篇目之间可比、哪些不可比）、'
+    '本次由这批文献产生的比较维度、每一维上各篇的位置、以及冲突裁决'
+    '（genuine_disagreement / different_perspectives / complementary / '
+    'not_comparable / insufficient_evidence / undetermined）。\n\n'
+    '**先决定这份报告要回答什么**。注意：四篇论文常常并不回答同一个问题，'
+    '这时候正确的做法是把这个事实本身写成 central_question，而不是假装它们在同一战场上。'
+    'thesis 写这份报告立住的判断；如果结论是"它们不可比"，thesis 就写这个。\n\n'
+    '**然后决定论述方式**（discourse_mode）。可选的论述组织方式包括但不限于：'
+    '理论演进（不同研究如何改变某个概念的定义）、竞争性解释（为什么对同一问题给出不同答案）、'
+    '方法论比较（不同方法改变了什么观察对象）、证据汇合（不同角度支持同一判断）、'
+    '适用边界（表面矛盾是否来自不同情境）、知识缺口（哪些问题仍无充分解释）。'
+    '**这些不是分类体系**，你可以提出别的方式，也可以组合使用。\n\n'
+    '**然后逐段规划**：purpose（这一段完成什么论述任务）、claims（用哪些论断 id）、'
+    'after（与上段的关系）、ends_with（推进到哪）。\n\n'
+    '**重要约束**：\n'
+    '① **不可比的篇目不得放在同一段里比较**。可比性结论是硬约束：'
+    '被判 not_comparable 的配对只能出现在说明"为什么不可比"的段落里。\n'
+    '② **不要退化成逐篇介绍**。判断方法：如果连续两段的 purpose 都是"介绍某篇"，'
+    '说明规划错了——应该按问题或按维度组织，篇目在论述中出现。\n'
+    '③ 裁决为 genuine_disagreement 的才是真分歧；different_perspectives 与 '
+    'complementary 不是分歧，不要写成对立。\n'
+    '④ insufficient_evidence 与 undetermined 要如实交代，不要用推测填满。\n'
+    '⑤ 段间关系要有推进，不要每段都是 then。\n\n'
+    '只返回 JSON：{"central_question":"…","thesis":"…","discourse_mode":"…",'
+    '"beats":[{"id":"b1","purpose":"…","move":"…","claims":["…"],'
+    '"after":"then","ends_with":"…"}],"uncertainties":["…"],"limitations":["…"]}')
+
+#: Writing prose against a plan.
+WRITE_TASK = (
+    '按给定的论述规划写正文。\n\n'
+    '**你的任务是写段落，不是列条目。**\n'
+    '· 每一段是一个完整的论述，围绕规划里该段的 purpose 展开。\n'
+    '· 一段里可以有多个论断，它们之间要有论证关系（因为、但是、所以、具体说），'
+    '而不是并列堆叠。\n'
+    '· 段落之间要有推进：下一段接住上一段留下的问题。\n'
+    '· **段落长度跟着内容走**，不要每段一样长。\n'
+    '· **不要每段都以论文名称或编号开头。**\n'
+    '· **不要套「研究 A……研究 B……这意味着……」这种句式。**\n'
+    '· **少用**「值得注意的是」「进一步而言」「这表明」「综上所述」这类连接词；'
+    '该用的时候用，不要当标点用。\n\n'
+    '**准确优先于流畅。** 以下必须做到：\n'
+    '① 每段要标出它用了哪些论断（claim_refs），**只能用在规划里给该段分配的论断**。\n'
+    '② 论断分三类：source（作者明确陈述，有原文引文）、inference（你的解释或推断）、'
+    'uncertain（材料不足）。**不得把 inference 写成 source 的语气**，'
+    '不得写"作者指出"来描述一条推断。\n'
+    '③ 不得新增材料里没有的结论、数字、页码或文献。\n'
+    '④ 不得把不同论文的发现混为一谈；归属必须对应正确的论文。\n'
+    '⑤ 压缩时**不得删掉限定条件**（样本范围、适用条件、作者自陈的局限）。\n'
+    '⑥ 不确定的地方保留不确定性，不要用推测把它写顺。\n\n'
+    '只返回 JSON：{"paragraphs":[{"beat":"b1","text":"……",'
+    '"claim_refs":["s1.c1","s1.c2"]}]}')
+
+#: When the discourse check fires, ask for a different organisation — not
+#: different words. Rewording a list leaves a list.
+REPLAN_TASK = (
+    '这份报告的段落规划有问题，需要重新规划，不是重写文字。\n\n'
+    '问题在于：{problem}\n\n'
+    '请重新决定论述怎么组织。注意：\n'
+    '· 如果问题是"连续逐篇介绍"，改为按问题、按维度或按争议组织，篇目在论述中出现而不是轮流当主角。\n'
+    '· 如果问题是"每段都在做同一件事"，检查是不是把同一个修辞动作重复了；'
+    '论述应该有推进，不是把同一件事说几遍。\n'
+    '· 如果问题是"段落太整齐"，回到材料本身：有的论证需要长段，有的只需要两句。\n'
+    '· 仍然只能用给你的论断 id，不能引入新论断。\n\n'
+    '只返回 JSON：{"central_question":"…","thesis":"…","discourse_mode":"…",'
+    '"beats":[{"id":"b1","purpose":"…","move":"…","claims":["…"],'
+    '"after":"then","ends_with":"…"}],"uncertainties":["…"],"limitations":["…"]}')
+
+
+def plan_data_single(card: object, limit_claims: int = 60) -> dict:
+    """The material a single-paper planner reads.
+
+    Everything here already exists in the analysis output. Nothing is
+    re-derived: the argument steps come from `discover_structure`, the
+    relations from `argument_graph`, the claims from the report itself.
+
+    Only claims a paragraph can legally use are offered. A `source` claim with
+    no verified quotation cannot be cited by prose — the verifier rejects it —
+    so offering it would invite a plan that is guaranteed to fail. Measured on
+    a real SEIR paper: one such claim (a figure-caption statement that could not
+    be matched verbatim) was assigned to a beat, the whole rewrite was then
+    rejected, and the reader got the claim list instead of the prose. The plan
+    should not have had the option.
+
+    Claims that cannot be cited are still counted and reported, so the planner
+    knows material exists but is unavailable rather than believing the paper had
+    less in it than it did.
+    """
+    card = card if isinstance(card, dict) else {}
+    table = narrative_plan.claims_by_id(card)
+    claims = []
+    withheld = 0
+    for claim_id, claim in table.items():
+        evidence = [ev for ev in (claim.get('evidence') or [])
+                    if isinstance(ev, dict) and ev.get('verified')]
+        kind = claim.get('kind')
+        # A source claim without a verified quote is not citable; an inference
+        # or an uncertain claim is citable without one.
+        if kind == 'source' and not evidence:
+            withheld += 1
+            continue
+        if len(claims) >= limit_claims:
+            continue
+        claims.append({
+            'id': claim_id,
+            'kind': kind,
+            'text': str(claim.get('text') or '')[:400],
+            'has_verified_evidence': bool(evidence),
+        })
+    return {
+        'title': str(card.get('title') or '')[:200],
+        'kind': card.get('kind'),
+        'coverage': card.get('coverage'),
+        'argument_steps': narrative_plan.structure_summary(card),
+        'relations': narrative_plan.relations_summary(card.get('argument_graph')),
+        'claims': claims,
+        'claims_not_citable': withheld,
+        'evaluation': _evaluation_digest(card.get('evaluation')),
+        'profile': _profile_digest(card.get('ledger')),
+        'warnings': [str(w)[:160] for w in (card.get('warnings') or [])[:6]],
+    }
+
+
+def plan_data_batch(cards: list, comparability: object, dimensions: list,
+                    conflicts: object, limit_claims: int = 80) -> dict:
+    """The material a cross-paper planner reads."""
+    papers = []
+    claims = []
+    for card in cards or []:
+        if not isinstance(card, dict):
+            continue
+        keys = card.get('source_keys') or []
+        key = str(keys[0]) if keys else ''
+        profile = _profile_digest(card.get('ledger'))
+        papers.append({
+            'key': key,
+            'title': str(card.get('title') or '')[:160],
+            'kind': card.get('kind'),
+            'profile': profile.get('profiles') or [],
+            'argument_steps': [s.get('name') for s in
+                               narrative_plan.structure_summary(card, limit=6)],
+        })
+        for claim_id, claim in narrative_plan.claims_by_id(card).items():
+            if len(claims) >= limit_claims:
+                break
+            evidence = [ev for ev in (claim.get('evidence') or [])
+                        if isinstance(ev, dict) and ev.get('verified')]
+            claims.append({
+                'id': '%s:%s' % (key, claim_id),
+                'paper': key,
+                'kind': claim.get('kind'),
+                'text': str(claim.get('text') or '')[:300],
+                'has_verified_evidence': bool(evidence),
+            })
+    return {
+        'papers': papers,
+        'claims': claims,
+        'comparability': _comparability_digest(comparability),
+        'dimensions': [str(d)[:80] for d in (dimensions or [])[:8]],
+        'conflicts': _conflicts_digest(conflicts),
+    }
+
+
+def _evaluation_digest(evaluation: object) -> dict:
+    """The evaluation, compressed to what a planner needs: which dimensions
+    were judged thin, since those need explaining in the report."""
+    source = evaluation if isinstance(evaluation, dict) else {}
+    thin = []
+    for dimension in source.get('dimensions') or []:
+        if not isinstance(dimension, dict):
+            continue
+        verdict = str(dimension.get('verdict') or '')
+        if verdict in ('partial', 'inadequate', 'not_reported'):
+            thin.append({'name': str(dimension.get('name') or '')[:60],
+                         'verdict': verdict,
+                         'reason': str(dimension.get('reason') or '')[:200]})
+    return {'profile': source.get('profile'), 'thin': thin[:6],
+            'skipped': str(source.get('skipped') or '')[:160]}
+
+
+def _profile_digest(ledger: object) -> dict:
+    profile = ((ledger or {}).get('document_profile') or {}) \
+        if isinstance(ledger, dict) else {}
+    return {
+        'profiles': [str((p or {}).get('profile') or '')
+                     for p in (profile.get('research_profiles') or [])],
+        'genres': [str((g or {}).get('label') or '')
+                   for g in (profile.get('document_genres') or [])],
+        'operations': [str((o or {}).get('label') or '')
+                       for o in (profile.get('knowledge_operations') or [])],
+    }
+
+
+def _comparability_digest(comparability: object) -> dict:
+    source = comparability if isinstance(comparability, dict) else {}
+    return {
+        'judged': source.get('judged'),
+        'comparable': source.get('comparable'),
+        'basis': str(source.get('basis') or '')[:600],
+        'note': str(source.get('note') or '')[:400],
+        'not_comparable': [
+            {'a': pair.get('a'), 'b': pair.get('b'),
+             'why': str(pair.get('why') or '')[:200]}
+            for pair in (source.get('not_comparable') or [])[:10]
+            if isinstance(pair, dict)],
+    }
+
+
+def _conflicts_digest(conflicts: object) -> dict:
+    source = conflicts if isinstance(conflicts, dict) else {}
+    out = {}
+    for verdict, rows in source.items():
+        if not rows:
+            continue
+        out[verdict] = [
+            {'text': str((row or {}).get('text') or '')[:240],
+             'pairs': (row or {}).get('pairs') or []}
+            for row in list(rows)[:6] if isinstance(row, dict)]
+    return out

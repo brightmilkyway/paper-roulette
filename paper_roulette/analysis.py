@@ -25,6 +25,9 @@ from . import figures as figure_scan
 from . import argument_graph
 from . import document_profile
 from . import field_status
+from . import narrative_plan
+from . import narrative_prompts
+from . import narrative_verify
 from . import profile_evaluation
 from . import prose_variety
 from . import relations
@@ -182,6 +185,152 @@ def _opening_text(evidence: object, limit: int = 6000) -> str:
         parts.append('第 %d 页：%s' % (page['page'], text[:budget]))
         budget -= len(text)
     return '\n\n'.join(parts)
+
+
+
+def _attach_paragraphs_batch(sections: list, paragraphs: list) -> list:
+    """Place a cross-paper report's paragraphs.
+
+    Different from the single-paper version in one way that matters: a batch
+    paragraph routinely draws on several papers, so its claims live in several
+    sections. Such a paragraph is placed in the section holding the *most* of
+    its claims rather than the first one, because in a comparison the section
+    that shares most of the evidence is the one whose question it is answering.
+
+    If no section holds any of its claims, the paragraph is dropped: the
+    verifier should have caught that, and placing it arbitrarily would break the
+    link between prose and evidence that the whole layer is built to keep.
+    """
+    if not isinstance(sections, list) or not isinstance(paragraphs, list):
+        return sections
+    home: dict[str, int] = {}
+    for index, section in enumerate(sections):
+        if not isinstance(section, dict):
+            continue
+        for claim_index, claim in enumerate(section.get('claims') or [], 1):
+            refs = claim.get('refs') if isinstance(claim, dict) else None
+            # Batch claims carry their own paper refs; the positional id is
+            # still recorded so a paragraph citing a bare position resolves.
+            home['s%d.c%d' % (index + 1, claim_index)] = index
+            for ref in (refs or []):
+                if isinstance(ref, dict) and ref.get('key'):
+                    home.setdefault('%s:s%d.c%d' % (ref['key'], index + 1, claim_index),
+                                    index)
+
+    placed: dict[int, list[dict]] = {}
+    for paragraph in paragraphs:
+        if not isinstance(paragraph, dict):
+            continue
+        refs = [str(ref) for ref in (paragraph.get('claim_refs') or [])]
+        tally: dict[int, int] = {}
+        for ref in refs:
+            if ref in home:
+                tally[home[ref]] = tally.get(home[ref], 0) + 1
+        if not tally:
+            continue
+        target = max(tally.items(), key=lambda row: (row[1], -row[0]))[0]
+        placed.setdefault(target, []).append({
+            'text': str(paragraph.get('text') or '').strip(),
+            'claim_refs': refs,
+        })
+
+    out = []
+    for index, section in enumerate(sections):
+        if not isinstance(section, dict):
+            out.append(section)
+            continue
+        updated = dict(section)
+        if placed.get(index):
+            updated['paragraphs'] = placed[index]
+        out.append(updated)
+    return out
+
+
+def _attach_paragraphs(sections: list, paragraphs: list) -> list:
+    """Place written paragraphs into the sections they belong to.
+
+    Paragraphs are not a parallel view of the claims — they are the readable
+    form of them, and the claims stay in place underneath so a reader can open a
+    paragraph and check it.
+
+    Where a paragraph lands
+    -----------------------
+
+    On the section holding the first claim it cites. A paragraph that draws on
+    claims from two sections belongs, awkwardly, in one of them; the first is
+    chosen because that is where the reader meets the argument. The paragraph
+    keeps its full `claim_refs`, so the cross-section references are still
+    visible.
+
+    A paragraph whose claims cannot be found anywhere is dropped rather than
+    placed arbitrarily — the verifier should have caught that, and if it did not,
+    dropping is the safer failure.
+    """
+    if not isinstance(sections, list) or not isinstance(paragraphs, list):
+        return sections
+    # Which section holds which claim id.
+    home: dict[str, int] = {}
+    for index, section in enumerate(sections):
+        if not isinstance(section, dict):
+            continue
+        for claim_index, _claim in enumerate(section.get('claims') or [], 1):
+            home['s%d.c%d' % (index + 1, claim_index)] = index
+
+    placed: dict[int, list[dict]] = {}
+    for paragraph in paragraphs:
+        if not isinstance(paragraph, dict):
+            continue
+        refs = [str(ref) for ref in (paragraph.get('claim_refs') or [])]
+        target = next((home[ref] for ref in refs if ref in home), None)
+        if target is None:
+            continue
+        placed.setdefault(target, []).append({
+            'text': str(paragraph.get('text') or '').strip(),
+            'claim_refs': refs,
+        })
+
+    out = []
+    for index, section in enumerate(sections):
+        if not isinstance(section, dict):
+            out.append(section)
+            continue
+        updated = dict(section)
+        if placed.get(index):
+            updated['paragraphs'] = placed[index]
+        out.append(updated)
+    return out
+
+
+def _merge_plan(plan: dict, raw: object) -> dict:
+    """Fold a model's plan answer into the plan skeleton.
+
+    Every field is coerced rather than trusted: a plan that arrives with a
+    string where a list belongs would fail much later, inside the writer, with
+    an error that says nothing about the plan.
+    """
+    answer = raw if isinstance(raw, dict) else {}
+    plan = dict(plan or {})
+    for key in ('central_question', 'thesis', 'discourse_mode'):
+        plan[key] = str(answer.get(key) or '')[:600]
+    beats = []
+    for index, beat in enumerate(answer.get('beats') or [], 1):
+        if not isinstance(beat, dict):
+            continue
+        beats.append({
+            'id': str(beat.get('id') or 'b%d' % index)[:40],
+            'purpose': str(beat.get('purpose') or '')[:400],
+            'move': str(beat.get('move') or '')[:40],
+            'claims': [str(ref) for ref in (beat.get('claims') or [])
+                       if isinstance(ref, (str, int))][:20],
+            'after': str(beat.get('after') or '')[:24],
+            'ends_with': str(beat.get('ends_with') or '')[:300],
+        })
+    plan['beats'] = beats
+    plan['uncertainties'] = [str(u)[:240] for u in (answer.get('uncertainties') or [])
+                             if u][:10]
+    plan['limitations'] = [str(l)[:240] for l in (answer.get('limitations') or [])
+                           if l][:10]
+    return plan
 
 
 def _provisional_value(value: object, has_abstract: bool, limit: int = 200) -> str:
@@ -1695,6 +1844,27 @@ class Analyzer:
                                                  warnings=warnings)
             except AnalysisError as exc:
                 warnings.append('未能抽取论证关系（%s）；节点保留，边为空。' % str(exc)[:120])
+        # The narrative layer runs last, after every piece of analysis it reads
+        # is final. Planning needs the argument graph's edges, and writing needs
+        # the plan; doing either earlier would mean planning around material
+        # that then changed.
+        narrative = self._narrative_for_card(
+            {'title': str(paper.get('title') or key), 'kind': 'paper',
+             'sections': sections, 'structure': structure,
+             'argument_graph': graph, 'evaluation': evaluation,
+             'coverage': coverage, 'warnings': warnings,
+             'ledger': ledger, 'source_keys': [key]},
+            requests, warnings)
+        if narrative.get('paragraphs'):
+            sections = _attach_paragraphs(sections, narrative['paragraphs'])
+        elif narrative.get('check'):
+            # Prose was attempted and rejected. Say so, so the reader knows the
+            # claim list is a fallback rather than the intended form.
+            reason = narrative_verify.fallback_reason(narrative['check'])
+            if reason:
+                warnings.append(reason)
+        for message in (narrative.get('plan') or {}).get('warnings') or []:
+            warnings.append('论述规划：' + message)
         # Taken after the last call, not before it: an audit that stops short of
         # the relation pass under-reports what the analysis cost and hides a
         # request that did happen.
@@ -1708,6 +1878,7 @@ class Analyzer:
                   'provider': self._settings.provider, 'usage': audit['usage'], 'source_keys': [key],
                   'question': question, 'audit': audit, 'fingerprint': evidence.get('fingerprint'),
                   'verification': 'normalized_whitespace_exact_substring',
+                  'narrative_plan': narrative.get('plan') or {},
                   'ledger': ledger}
         return self._safe(result)
 
@@ -2039,6 +2210,203 @@ class Analyzer:
                 'not_comparable': not_comparable,
                 'note': str(raw.get('note') or '')[:600],
                 'judged': True}
+
+    # --- narrative layer -------------------------------------------------
+    #
+    # These three steps sit between the analysis and the reader. The analysis
+    # already decided what is true and what supports it; what was missing was a
+    # decision about how to say it. Writing claims one after another and then
+    # tidying the wording produces a tidy list, which is what the reports were.
+    #
+    # So: plan the argument first, write prose against the plan, then check the
+    # prose against the claim table. If the check fails, the report keeps the
+    # claim list — a worse read but a guarantee that survives.
+
+    def plan_narrative(self, card: dict, requests: list[dict],
+                       warnings: list[str] | None = None) -> dict:
+        """Decide how a single paper should be argued before writing it.
+
+        The plan follows the paper's own reconstructed structure, not a template.
+        `discover_structure` already did that work; reusing it is the point.
+        """
+        data = narrative_prompts.plan_data_single(card)
+        claim_ids = narrative_plan.claim_ids_of(card)
+        plan = narrative_plan.empty_plan()
+        plan['mode'] = 'single'
+
+        if not data.get('claims'):
+            plan['warnings'].append('没有可用于规划的论断，无法生成论述。')
+            return plan
+
+        try:
+            raw = self._call('narrative:plan', data,
+                             narrative_prompts.SINGLE_PLAN_TASK, requests,
+                             max_tokens=3000)
+        except AnalysisError as exc:
+            plan['warnings'].append('论述规划未完成（%s）。' % str(exc)[:120])
+            return plan
+
+        plan = _merge_plan(plan, raw)
+        check = narrative_plan.validate(plan, claim_ids)
+        plan['warnings'].extend(check['warnings'])
+        if not check['ok']:
+            plan['warnings'].extend(check['problems'])
+            plan['beats'] = []
+        return plan
+
+    def plan_narrative_batch(self, cards: list[dict], comparability: object,
+                             dimensions: list, conflicts: object,
+                             requests: list[dict],
+                             warnings: list[str] | None = None) -> dict:
+        """Decide how a cross-paper report should be argued."""
+        data = narrative_prompts.plan_data_batch(
+            cards, comparability, dimensions, conflicts)
+        plan = narrative_plan.empty_plan()
+        plan['mode'] = 'batch'
+
+        if not data.get('claims'):
+            plan['warnings'].append('没有可用于规划的论断，无法生成论述。')
+            return plan
+
+        try:
+            raw = self._call('narrative:plan', data,
+                             narrative_prompts.BATCH_PLAN_TASK, requests,
+                             max_tokens=3000)
+        except AnalysisError as exc:
+            plan['warnings'].append('论述规划未完成（%s）。' % str(exc)[:120])
+            return plan
+
+        plan = _merge_plan(plan, raw)
+        # The ids in a batch plan are namespaced "paper:claim"; validation needs
+        # the same table the plan was given, so it is rebuilt here rather than
+        # passed in, keeping the two in step by construction.
+        known = {row['id'] for row in data.get('claims') or []}
+        check = narrative_plan.validate(plan, known)
+        plan['warnings'].extend(check['warnings'])
+        if not check['ok']:
+            plan['warnings'].extend(check['problems'])
+            plan['beats'] = []
+        return plan
+
+    def write_narrative(self, plan: dict, claims: dict,
+                        requests: list[dict],
+                        warnings: list[str] | None = None) -> list[dict]:
+        """Write paragraphs against a plan.
+
+        The plan is rendered as prose instructions rather than a field dump,
+        because the writer reads it as direction and a dump reads as a form.
+        """
+        if not isinstance(plan, dict) or not plan.get('beats'):
+            return []
+        payload = {
+            'plan': narrative_plan.render_plan(plan),
+            'claims': [{'id': claim_id,
+                        'kind': (claims.get(claim_id) or {}).get('kind'),
+                        'text': str((claims.get(claim_id) or {}).get('text') or '')[:400]}
+                       for beat in plan.get('beats') or []
+                       for claim_id in (beat.get('claims') or [])
+                       if claim_id in claims],
+        }
+        # The same claim can serve two beats; the writer should see it once.
+        seen: set[str] = set()
+        unique = []
+        for row in payload['claims']:
+            if row['id'] in seen:
+                continue
+            seen.add(row['id'])
+            unique.append(row)
+        payload['claims'] = unique
+
+        try:
+            raw = self._call('narrative:write', payload,
+                             narrative_prompts.WRITE_TASK, requests,
+                             max_tokens=8000)
+        except AnalysisError as exc:
+            if warnings is not None:
+                warnings.append('论述生成未完成（%s）。' % str(exc)[:120])
+            return []
+        rows = raw.get('paragraphs')
+        return [row for row in rows if isinstance(row, dict)] \
+            if isinstance(rows, list) else []
+
+    def verify_narrative(self, paragraphs: list[dict], plan: dict, claims: dict,
+                         paper_of_claim: dict | None = None) -> dict:
+        """Check written prose against the claim table before it is accepted."""
+        return narrative_verify.check_paragraphs(
+            paragraphs, plan, claims, paper_of_claim)
+
+    def _narrative_for_batch(self, cards: list, comparability: object,
+                             dimensions: list, conflicts: object,
+                             sections: list, requests: list[dict],
+                             warnings: list[str]) -> dict:
+        """Plan, write and verify a cross-paper report's paragraphs.
+
+        The claim ids here are namespaced `paper:claim`, because a batch report
+        draws on several papers and a bare `s1.c1` would be ambiguous. The
+        writer receives that same namespace, so the refs it returns are checked
+        against the same table it was given.
+        """
+        plan = self.plan_narrative_batch(cards, comparability, dimensions,
+                                         conflicts, requests, warnings)
+        if not plan.get('beats'):
+            return {'paragraphs': [], 'plan': plan, 'check': {}}
+
+        # The claim table the plan points into, keyed the way the planner saw it.
+        table: dict[str, dict] = {}
+        paper_of_claim: dict[str, str] = {}
+        for card in cards or []:
+            if not isinstance(card, dict):
+                continue
+            keys = card.get('source_keys') or []
+            paper = str(keys[0]) if keys else ''
+            for claim_id, claim in narrative_plan.claims_by_id(card).items():
+                full = '%s:%s' % (paper, claim_id)
+                table[full] = claim
+                paper_of_claim[full] = paper
+
+        paragraphs = self.write_narrative(plan, table, requests, warnings)
+        if not paragraphs:
+            return {'paragraphs': [], 'plan': plan, 'check': {}}
+        check = self.verify_narrative(paragraphs, plan, table, paper_of_claim)
+        if not check.get('ok'):
+            return {'paragraphs': [], 'plan': plan, 'check': check}
+        # Keep the paragraphs that passed. A paragraph that failed is dropped
+        # and its section shows the claim list, which is the auditable form;
+        # rejecting the whole report over one bad paragraph threw away prose
+        # that was correct.
+        kept = narrative_verify.keep_good(paragraphs, check)
+        return {'paragraphs': kept, 'plan': plan, 'check': check}
+
+    def _narrative_for_card(self, card: dict, requests: list[dict],
+                            warnings: list[str]) -> dict:
+        """Plan, write and verify a single-paper report's paragraphs.
+
+        Returns ``{'paragraphs': [...], 'plan': {...}, 'check': {...}}``.
+        An empty paragraph list means the report keeps its claim list; the
+        reason is already in ``check`` and is written into the warnings by the
+        caller so the reader knows prose was attempted and rejected.
+        """
+        plan = self.plan_narrative(card, requests, warnings)
+        if not plan.get('beats'):
+            return {'paragraphs': [], 'plan': plan, 'check': {}}
+        claims = narrative_plan.claims_by_id(card)
+        paragraphs = self.write_narrative(plan, claims, requests, warnings)
+        if not paragraphs:
+            return {'paragraphs': [], 'plan': plan, 'check': {}}
+        paper_of_claim = {}
+        for claim_id, claim in claims.items():
+            keys = [str(ev.get('key')) for ev in (claim.get('evidence') or [])
+                    if isinstance(ev, dict) and ev.get('key')]
+            paper_of_claim[claim_id] = keys[0] if keys else ''
+        check = self.verify_narrative(paragraphs, plan, claims, paper_of_claim)
+        if not check.get('ok'):
+            return {'paragraphs': [], 'plan': plan, 'check': check}
+        # Keep the paragraphs that passed. A paragraph that failed is dropped
+        # and its section shows the claim list, which is the auditable form;
+        # rejecting the whole report over one bad paragraph threw away prose
+        # that was correct.
+        kept = narrative_verify.keep_good(paragraphs, check)
+        return {'paragraphs': kept, 'plan': plan, 'check': check}
 
     def _smooth_prose(self, sections: list[dict], contrasts: list[dict],
                       variety: dict, requests: list[dict],
@@ -2669,7 +3037,6 @@ class Analyzer:
         if variety['level'] == 'rewrite' and not variety.get('rewritten'):
             warnings.append('这份报告的文字重复度偏高，且未能改善；读的时候请注意这些论断的写法雷同。')
 
-
         if not contrasts:
             warnings.append('本批次没有产出可报告的对照论断，报告仅含逐篇卡片。')
         if retrieval_stats['dimensions']:
@@ -2711,6 +3078,31 @@ class Analyzer:
                                  'reason': verdict.get('reason') or '',
                                  'resolved': bool(verdict)})
             conflicts[kind] = rows
+        # The narrative layer, for cross-paper reports.
+        #
+        # It runs after the sameness check, not instead of it. That check
+        # catches wording; this one decides whether the report has an argument
+        # at all. A report can pass the first and still be a list of
+        # comparisons — which is what the four-paper run was, and what the
+        # planner is for.
+        #
+        # `_smooth_prose` above stays as it was: it is the fallback path, and
+        # keeping it means a report whose paragraphs fail verification still
+        # gets the tidier claim list rather than the raw one.
+        narrative = self._narrative_for_batch(
+            cards, comparability, dimensions, conflicts, sections, requests,
+            warnings)
+        if narrative.get('paragraphs'):
+            sections = _attach_paragraphs_batch(sections, narrative['paragraphs'])
+            warnings.append('本次报告按论述组织呈现；每段可展开查看它依据的论断与原文证据。')
+        elif narrative.get('check'):
+            reason = narrative_verify.fallback_reason(narrative['check'])
+            if reason:
+                warnings.append(reason)
+        for message in (narrative.get('plan') or {}).get('warnings') or []:
+            warnings.append('论述规划：' + message)
+
+
         audit = self._audit(requests)
         return self._safe({
             'title': '多文献横向比较', 'kind': 'batch', 'sections': sections,

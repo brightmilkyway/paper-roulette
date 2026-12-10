@@ -71,7 +71,43 @@ def stage_handler(payload):
         return response(evaluation())
     if '存在哪些关系' in messages:
         return response({'edges': []})
+    # The narrative layer: a plan, then prose written against it. The write
+    # marker is checked first because the write task quotes the plan it was
+    # given, so it also contains the word the plan marker matches on.
+    if '按给定的论述规划写正文' in messages:
+        return response(narrative_paragraphs())
+    if '论述规划' in messages:
+        return response(narrative_plan())
     return response(report(headings=tuple(name for name, _ in MOCK_STEPS) + (CHECK_SECTION,)))
+
+
+def narrative_plan():
+    """A plan over the claims the mock report actually has.
+
+    The mock report carries one claim, so the plan uses one beat. An earlier
+    version of this fixture assigned a second beat to `s1.c2`, which does not
+    exist — and the planner correctly refused the whole plan, because a plan may
+    not introduce claims. The fixture was wrong, not the check.
+    """
+    return {'central_question': 'What changes in this paper?',
+            'thesis': 'The paper argues that the setting changes the result.',
+            'discourse_mode': 'reconstruct the argument in the paper’s own order',
+            'beats': [{'id': 'b1', 'purpose': 'state the question and the answer',
+                       'move': 'frame', 'claims': ['s1.c1'], 'after': 'then',
+                       'ends_with': 'the reader knows what is being claimed'}],
+            'uncertainties': [], 'limitations': []}
+
+
+def narrative_paragraphs():
+    """Prose that cites only the claims the fixture plan assigned."""
+    return {'paragraphs': [
+        {'beat': 'b1',
+         'text': 'The paper asks what changes when the setting changes, and answers that '
+                 'the setting is what carries the effect. That answer is stated early and '
+                 'the rest of the paper works out what follows from it, without extending '
+                 'the claim further than the material allows.',
+         'claim_refs': ['s1.c1']},
+    ]}
 
 
 def classification():
@@ -145,10 +181,11 @@ def test_environment_overrides_and_requests(settings):
         assert payload['model'] == 'test-model'
         assert payload['response_format'] == {'type': 'json_object'}
         # The stage order: extract (6000), structure (4000), classify (2000),
-        # evaluate (3000), report (16000), then relations (2500) over the
-        # nodes the report produced.
+        # evaluate (3000), report (16000), relations (2500), then the narrative
+        # layer: plan (3000) and write (8000).
         assert payload['max_tokens'] == {1: 6000, 2: 4000, 3: 2000, 4: 3000,
-                                         5: 16000, 6: 2500}.get(len(calls), 16000)
+                                         5: 16000, 6: 2500, 7: 3000,
+                                         8: 8000}.get(len(calls), 16000)
         assert sum(len(m['content']) for m in payload['messages']) <= MAX_INPUT_CHARS
         return stage_handler(payload)
 
@@ -156,9 +193,9 @@ def test_environment_overrides_and_requests(settings):
                             'PAPER_ROULETTE_AI_MODEL': 'test-model', 'PAPER_ROULETTE_AI_API_KEY': 'override-secret'})
     result = ai.analyze(paper(), evidence(), 'What changes?', related=[{'key': 'B', 'title': 'Related',
                                                                  'abstract': 'Secret related fulltext view'}])
-    # Six stages: extraction, structure, classification, evaluation, relations,
-    # and the report itself.
-    assert len(calls) == 6
+    # Eight stages: extraction, structure, classification, evaluation, relations,
+    # the report itself, then the narrative layer's plan and write.
+    assert len(calls) == 8
     # The headings now come from the paper's own reconstructed structure.
     assert [s['heading'] for s in result['sections']] == [
         '提出研究问题', '报告发现', '与既有工作对照', CHECK_SECTION]
@@ -168,9 +205,11 @@ def test_environment_overrides_and_requests(settings):
     assert ref['page'] == 1 and ref['verified'] is True
     assert 'label' not in ref
     assert 'Secret related fulltext view' not in json.dumps(calls)
-    assert result['usage']['prompt_tokens'] == 60
-    assert result['usage']['prompt_tokens_details']['cached_tokens'] == 12
-    assert len(result['audit']['requests']) == 6
+    # Eight calls now: the six analysis stages plus the narrative plan and
+    # write. The mock answers each with a fixed usage of 10 prompt / 2 cached.
+    assert result['usage']['prompt_tokens'] == 80
+    assert result['usage']['prompt_tokens_details']['cached_tokens'] == 16
+    assert len(result['audit']['requests']) == 8
     assert 'override-secret' not in json.dumps(result)
     assert any('物理页' in w for w in result['warnings'])
 
@@ -311,8 +350,8 @@ def test_transient_status_retries_once_then_succeeds(settings, monkeypatch):
         return stage_handler(json.loads(request.content))
 
     result = analyzer(handler).analyze(paper(), evidence())
-    # Six stages, plus the one retry after the 503.
-    assert len(calls) == 7
+    # Eight stages, plus the one retry after the 503.
+    assert len(calls) == 9
     assert result['audit']['requests'][0]['http_status'] == 503
 
 
@@ -432,6 +471,25 @@ def staged_handler(calls, *, assert_budget=True):
             assert sum(len(m['content']) for m in payload['messages']) <= MAX_INPUT_CHARS
         if '哪些之间可以比较' in task:
             return response(comparability_response())
+        # The narrative layer for a batch report: plan, then prose. Checked
+        # before the shapes below, because the write task quotes the plan and
+        # would otherwise match on 'contrasts'.
+        if '按给定的论述规划写正文' in task:
+            return response({'paragraphs': [
+                {'beat': 'b1',
+                 'text': 'Comparing these papers turns on what each one treats as its unit '
+                         'of evidence, and the difference is not a disagreement about facts '
+                         'but about what would count as one.',
+                 'claim_refs': ['A:s1.c1']}]})
+        if '跨文献比较报告' in task and '论述规划' in task:
+            return response({'central_question': 'What do these papers disagree about?',
+                             'thesis': 'They do not disagree; they measure different things.',
+                             'discourse_mode': 'compare by unit of evidence',
+                             'beats': [{'id': 'b1', 'purpose': 'state the axis of comparison',
+                                        'move': 'contrast', 'claims': ['A:s1.c1'],
+                                        'after': 'then',
+                                        'ends_with': 'the reader sees the axis'}],
+                             'uncertainties': [], 'limitations': []})
         if '写法太整齐' in task:
             # The rewrite stage: return one rewritten sentence per input.
             return response({'claims': [('重写后：' + str(row.get('text') or ''))[:400]
@@ -454,9 +512,11 @@ def test_synthesis_discovers_dimensions_and_keeps_original_cards(settings):
     calls = []
     result = analyzer(staged_handler(calls)).synthesize(cards, 'Where do these methods differ?')
     # Comparability, one schema call, one per dimension, then triage and
-    # argument — plus the sameness rewrite, which this fixture triggers because
-    # its canned contrasts really are repetitive.
-    assert len(calls) == 6, [json.loads(c['messages'][1]['content']).keys() for c in calls]
+    # argument — plus the sameness rewrite (this fixture's canned contrasts
+    # really are repetitive) and the narrative plan and write.
+    assert len(calls) == 8, [json.loads(c['messages'][1]['content']).keys() for c in calls]
+    stages = [row['stage'] for row in result['audit']['requests']]
+    assert 'narrative:plan' in stages and 'narrative:write' in stages
     # The rewrite is a separate stage and is recorded as such.
     assert any(row['stage'] == 'synth:smooth' for row in result['audit']['requests'])
     assert result['cards'] == cards
@@ -698,9 +758,9 @@ def test_default_client_ignores_malformed_inherited_proxy(settings, monkeypatch)
     monkeypatch.setattr('paper_roulette.analysis.httpx.Client', factory)
     result = Analyzer(environ={}).analyze(paper(), evidence())
     assert result['kind'] == 'paper'
-    # Six stages now: extraction, structure, classification, evaluation,
-    # relations, final.
-    assert len(calls) == 6
+    # Eight stages now: extraction, structure, classification, evaluation,
+    # relations, final, then the narrative plan and write.
+    assert len(calls) == 8
     assert all(o['trust_env'] is False and o['proxy'] is None for o in options)
 
 
