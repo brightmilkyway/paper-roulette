@@ -7,6 +7,8 @@ change without touching the analysis engine.
 """
 from __future__ import annotations
 
+import json
+
 from . import narrative_plan
 
 #: Planning a single paper.
@@ -174,10 +176,22 @@ def plan_data_single(card: object, limit_claims: int = 60) -> dict:
 
 
 def plan_data_batch(cards: list, comparability: object, dimensions: list,
-                    conflicts: object, limit_claims: int = 80) -> dict:
-    """The material a cross-paper planner reads."""
+                    conflicts: object, limit_claims: int = 80,
+                    budget: int = 12000) -> dict:
+    """The material a cross-paper planner reads.
+
+    Trimmed to a character budget, because the planner's request has a ceiling
+    and a four-paper batch overran it: measured 2026-12-09, the payload was
+    15,725 characters against a 16,000 limit shared with the system prompt and
+    the task, so the request was refused outright and the report fell back to
+    the claim list with no plan at all.
+
+    Trimming order matters. The comparability judgement and the conflict
+    verdicts are the *decisions* the planner reasons from, so they are kept in
+    full; claims are shortened first, then dropped from the tail, because a
+    plan needs some claims but does not need every one.
+    """
     papers = []
-    claims = []
     for card in cards or []:
         if not isinstance(card, dict):
             continue
@@ -186,12 +200,19 @@ def plan_data_batch(cards: list, comparability: object, dimensions: list,
         profile = _profile_digest(card.get('ledger'))
         papers.append({
             'key': key,
-            'title': str(card.get('title') or '')[:160],
+            'title': str(card.get('title') or '')[:120],
             'kind': card.get('kind'),
             'profile': profile.get('profiles') or [],
-            'argument_steps': [s.get('name') for s in
-                               narrative_plan.structure_summary(card, limit=6)],
+            'argument_steps': [str(s.get('name'))[:80] for s in
+                               narrative_plan.structure_summary(card, limit=5)],
         })
+
+    claims = []
+    for card in cards or []:
+        if not isinstance(card, dict):
+            continue
+        keys = card.get('source_keys') or []
+        key = str(keys[0]) if keys else ''
         for claim_id, claim in narrative_plan.claims_by_id(card).items():
             if len(claims) >= limit_claims:
                 break
@@ -201,16 +222,26 @@ def plan_data_batch(cards: list, comparability: object, dimensions: list,
                 'id': '%s:%s' % (key, claim_id),
                 'paper': key,
                 'kind': claim.get('kind'),
-                'text': str(claim.get('text') or '')[:300],
+                'text': str(claim.get('text') or '')[:260],
                 'has_verified_evidence': bool(evidence),
             })
-    return {
+
+    payload = {
         'papers': papers,
         'claims': claims,
         'comparability': _comparability_digest(comparability),
         'dimensions': [str(d)[:80] for d in (dimensions or [])[:8]],
         'conflicts': _conflicts_digest(conflicts),
     }
+
+    # Shrink until it fits: first the claim texts, then the claim count.
+    for text_limit, keep in ((260, 80), (180, 60), (120, 40), (90, 24)):
+        for claim in payload['claims']:
+            claim['text'] = claim['text'][:text_limit]
+        payload['claims'] = payload['claims'][:keep]
+        if len(json.dumps(payload, ensure_ascii=False)) <= budget:
+            break
+    return payload
 
 
 def _evaluation_digest(evaluation: object) -> dict:

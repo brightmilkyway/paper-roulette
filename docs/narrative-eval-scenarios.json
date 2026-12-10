@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "note": "Narrative layer comparison material. Six scenarios, one or more papers each, chosen so that a report has a *different job* in each. This is not the accuracy corpus (docs/evaluation-corpus.json) — that one asks whether the analysis is right; this one asks whether the report is readable and whether it argues. The two are deliberately separate because a paper can be analysed correctly and written up badly, and conflating them would let a good score on one hide a bad score on the other.",
+  "rules": {
+    "licences": "Every paper must carry a licence that permits commercial use and adaptation: CC BY, CC BY-SA, CC0, or public domain. NonCommercial and NoDerivatives are excluded. The licence is read per paper from its own landing page, never assumed from the venue or the category — measured 2026-12-09, arXiv licences are chosen by each submitter and the Atom API does not expose the field at all.",
+    "no_cherry_picking": "Papers are chosen for the shape of the task, not for how well the tool handles them. A scenario the tool fails is more informative than one it passes, so failures stay in the set and are reported.",
+    "baseline": "Every scenario is generated twice with the same model and settings: once through the claim-list path (the pre-narrative baseline, preserved as `_smooth_prose` output) and once through the narrative path. Both outputs are kept.",
+    "what_this_cannot_show": "These scenarios cannot establish accuracy or F1 — that needs a human-labelled baseline which does not exist. They can show whether a report reads as an argument, and whether its claims still check out."
+  },
+  "scenarios": [
+    {
+      "id": "single_empirical",
+      "label": "单篇实证研究",
+      "job": "跟住作者从问题到证据的推进，不把方法当结论",
+      "papers": ["2012.13792"],
+      "arxiv": "2012.13792",
+      "licence": "CC BY 4.0",
+      "licence_source": "https://arxiv.org/abs/2012.13792",
+      "status": "in-corpus",
+      "why_this_paper": "公式密集的解析论文。首轮实测里它暴露了结构还原被截断的缺陷，是压力最大的单篇材料。"
+    },
+    {
+      "id": "single_theoretical",
+      "label": "单篇理论性论文",
+      "job": "重建概念与论证，不强行套「背景—方法—结果」",
+      "papers": [],
+      "status": "needed",
+      "why_this_paper": "现有四篇里没有纯理论建构论文。SEIR 那篇虽有理论成分，但以推导为主，不能代替。需要一篇以概念区分或框架提出为主、没有数据的方法论/理论文章。"
+    },
+    {
+      "id": "multi_agreeing",
+      "label": "多篇结论一致的论文",
+      "job": "把不同来源汇成一个判断，不逐篇介绍",
+      "papers": [],
+      "status": "needed",
+      "why_this_paper": "现有四篇分属四个学科，没有两篇结论一致。这一场景要测的是「证据汇合」——几篇从不同角度支持同一判断时，报告应当综合而不是轮流复述。缺这一场景，就测不出报告在**没有分歧**时会不会硬凑分歧。"
+    },
+    {
+      "id": "multi_conflicting",
+      "label": "多篇结论相互冲突的论文",
+      "job": "把冲突放在正确层次，不把视角差异写成事实矛盾",
+      "papers": [],
+      "status": "needed",
+      "why_this_paper": "同上，现有四篇没有真冲突。这一场景测的是裁决是否落在 `genuine_disagreement` 而不是 `different_perspectives`，以及报告有没有把不同结论并列成对立。"
+    },
+    {
+      "id": "multi_incomparable",
+      "label": "对象与方法不同、可比性有限的论文",
+      "job": "如实说明不可比，不为了报告完整而强行比较",
+      "papers": ["2012.13792", "2410.10075", "2406.01021", "2603.19940"],
+      "status": "in-corpus",
+      "why_this_paper": "现有四篇正好构成这一场景：流行病学解析解、LLM 微调、计算文学、文学主题建模。实测裁决为 0 条 genuine_disagreement、8 对不可比，是这一场景的正确结果。"
+    },
+    {
+      "id": "humanities_speculative",
+      "label": "人文社科及思辨类论文",
+      "job": "按论文自己的推进方式组织，不要求样本量与统计检验",
+      "papers": ["2603.19940"],
+      "arxiv": "2603.19940",
+      "licence": "CC BY 4.0",
+      "licence_source": "https://arxiv.org/abs/2603.19940",
+      "status": "in-corpus",
+      "why_this_paper": "计算细读，研究对象是诗体小说。实测首轮被判为 methods_models_resources，暴露了「画像只给标签不给定义」的缺陷。"
+    }
+  ],
+  "metrics": {
+    "note": "Six dimensions from the task brief. Scored by a reader, not by the tool: no score here is produced by the code, and the repetition detector's output is explicitly not one of them.",
+    "dimensions": [
+      {"id": "readability", "question": "是否自然、易于阅读？", "scale": "1-5"},
+      {"id": "argumentative_coherence", "question": "论述是否具有逻辑推进？", "scale": "1-5"},
+      {"id": "synthesis_quality", "question": "是否真正综合了多篇研究？（仅跨文献场景）", "scale": "1-5"},
+      {"id": "evidence_fidelity", "question": "是否忠实于原文证据？", "scale": "1-5"},
+      {"id": "attribution_accuracy", "question": "是否正确归属研究结论？", "scale": "1-5"},
+      {"id": "reading_utility", "question": "是否真正帮助理解论文？", "scale": "1-5"}
+    ],
+    "forbidden": "ROUGE、BLEU、重复率、检测器分数都不得单独作为「新版更好」的证据。它们能说明文字变了，不能说明文字变好了。"
+  },
+  "blind_review": {
+    "status": "pending-human",
+    "note": "新旧两版输出按场景配对，去掉版本标记后交人评分。我需要人来做这一步：一个人自己评自己的输出不构成盲评，而标成「非盲评」再声称质量提升，是任务书 §十.9 明确禁止的。",
+    "packet": "docs/narrative-eval-packet.md 说明如何取材料、如何配对、如何记录。"
+  }
+}

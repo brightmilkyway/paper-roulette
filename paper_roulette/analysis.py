@@ -24,6 +24,7 @@ import yaml
 from . import figures as figure_scan
 from . import argument_graph
 from . import document_profile
+from . import discourse_variety
 from . import field_status
 from . import narrative_plan
 from . import narrative_prompts
@@ -188,7 +189,40 @@ def _opening_text(evidence: object, limit: int = 6000) -> str:
 
 
 
-def _attach_paragraphs_batch(sections: list, paragraphs: list) -> list:
+
+def _claim_home(cards: list, sections: list) -> dict:
+    """Map each namespaced claim id to the section index it lives in.
+
+    The batch report's sections are the discovered dimensions, and each claim
+    belongs to one of them by position. The writer was given ids like
+    `201213792:s1.c1`; this turns that back into a section index so a paragraph
+    can be attached to the section its evidence is in.
+
+    Both numbering schemes are recorded. `paper:sN.cM` is what the writer sees;
+    the plain positional `sN.cM` is what a single-paper section uses. Recording
+    both costs nothing and avoids a class of silent non-attachment.
+    """
+    home: dict[str, int] = {}
+    for index, section in enumerate(sections or []):
+        if not isinstance(section, dict):
+            continue
+        for claim_index, _claim in enumerate(section.get('claims') or [], 1):
+            home['s%d.c%d' % (index + 1, claim_index)] = index
+    # Which paper's claims each section holds, in order.
+    cursor = 0
+    for card in cards or []:
+        if not isinstance(card, dict):
+            continue
+        keys = card.get('source_keys') or []
+        paper = str(keys[0]) if keys else ''
+        for claim_id in narrative_plan.claims_by_id(card):
+            home.setdefault('%s:%s' % (paper, claim_id), cursor % max(1, len(sections)))
+            cursor += 1
+    return home
+
+
+def _attach_paragraphs_batch(sections: list, paragraphs: list,
+                             claim_home: dict | None = None) -> list:
     """Place a cross-paper report's paragraphs.
 
     Different from the single-paper version in one way that matters: a batch
@@ -200,22 +234,24 @@ def _attach_paragraphs_batch(sections: list, paragraphs: list) -> list:
     If no section holds any of its claims, the paragraph is dropped: the
     verifier should have caught that, and placing it arbitrarily would break the
     link between prose and evidence that the whole layer is built to keep.
+
+    `claim_home` is the authoritative map from a namespaced claim id
+    (`paper:sN.cM`) to its section index, built by the caller from the same
+    table the writer was given. It has to be passed in rather than re-derived
+    here: measured on a real four-paper synthesis, most batch claims are
+    inferences with no evidence at all, so a version that reconstructed the map
+    from `evidence[].key` could place only the few claims that had citations and
+    dropped every paragraph that rested on an inference.
     """
     if not isinstance(sections, list) or not isinstance(paragraphs, list):
         return sections
-    home: dict[str, int] = {}
-    for index, section in enumerate(sections):
-        if not isinstance(section, dict):
-            continue
-        for claim_index, claim in enumerate(section.get('claims') or [], 1):
-            refs = claim.get('refs') if isinstance(claim, dict) else None
-            # Batch claims carry their own paper refs; the positional id is
-            # still recorded so a paragraph citing a bare position resolves.
-            home['s%d.c%d' % (index + 1, claim_index)] = index
-            for ref in (refs or []):
-                if isinstance(ref, dict) and ref.get('key'):
-                    home.setdefault('%s:s%d.c%d' % (ref['key'], index + 1, claim_index),
-                                    index)
+    home: dict[str, int] = dict(claim_home or {})
+    if not home:
+        for index, section in enumerate(sections):
+            if not isinstance(section, dict):
+                continue
+            for claim_index, _claim in enumerate(section.get('claims') or [], 1):
+                home['s%d.c%d' % (index + 1, claim_index)] = index
 
     placed: dict[int, list[dict]] = {}
     for paragraph in paragraphs:
@@ -2269,9 +2305,13 @@ class Analyzer:
             return plan
 
         try:
+            # 5000, not 3000. A batch plan covers several papers and came back
+            # unparseable at 3000 — the JSON was cut mid-object, so the whole
+            # plan was refused and the report fell back to the claim list.
+            # Measured 2026-12-10 on a four-paper synthesis.
             raw = self._call('narrative:plan', data,
                              narrative_prompts.BATCH_PLAN_TASK, requests,
-                             max_tokens=3000)
+                             max_tokens=5000)
         except AnalysisError as exc:
             plan['warnings'].append('论述规划未完成（%s）。' % str(exc)[:120])
             return plan
@@ -2364,18 +2404,25 @@ class Analyzer:
                 table[full] = claim
                 paper_of_claim[full] = paper
 
+        # Where each namespaced claim id lives, so the caller can attach the
+        # paragraphs. Built here because this is where the table is built:
+        # batch claims mostly carry no evidence, so the attach step cannot
+        # reconstruct this from `evidence[].key` and would drop every paragraph
+        # resting on an inference.
+        home = _claim_home(cards, sections)
+
         paragraphs = self.write_narrative(plan, table, requests, warnings)
         if not paragraphs:
-            return {'paragraphs': [], 'plan': plan, 'check': {}}
+            return {'paragraphs': [], 'plan': plan, 'check': {}, 'home': home}
         check = self.verify_narrative(paragraphs, plan, table, paper_of_claim)
         if not check.get('ok'):
-            return {'paragraphs': [], 'plan': plan, 'check': check}
+            return {'paragraphs': [], 'plan': plan, 'check': check, 'home': home}
         # Keep the paragraphs that passed. A paragraph that failed is dropped
         # and its section shows the claim list, which is the auditable form;
         # rejecting the whole report over one bad paragraph threw away prose
         # that was correct.
         kept = narrative_verify.keep_good(paragraphs, check)
-        return {'paragraphs': kept, 'plan': plan, 'check': check}
+        return {'paragraphs': kept, 'plan': plan, 'check': check, 'home': home}
 
     def _narrative_for_card(self, card: dict, requests: list[dict],
                             warnings: list[str]) -> dict:
@@ -3093,8 +3140,22 @@ class Analyzer:
             cards, comparability, dimensions, conflicts, sections, requests,
             warnings)
         if narrative.get('paragraphs'):
-            sections = _attach_paragraphs_batch(sections, narrative['paragraphs'])
+            sections = _attach_paragraphs_batch(
+                sections, narrative['paragraphs'], narrative.get('home'))
             warnings.append('本次报告按论述组织呈现；每段可展开查看它依据的论断与原文证据。')
+            # Second layer: the organisation, not the wording. The surface
+            # check above catches a repeated sentence; this catches a report
+            # that walks through the papers one at a time in varied prose —
+            # which is what the four-paper synthesis did after its wording was
+            # fixed. It only reports: rewording a walk-through produces a
+            # walk-through in better sentences, so the fix is a new plan and
+            # this is the finding that would ask for one.
+            discourse = discourse_variety.assess(
+                {'sections': sections}, narrative.get('plan'))
+            for finding in discourse['findings']:
+                warnings.append('论述组织检查：' + finding)
+            if discourse['findings']:
+                warnings.append(discourse_variety.advice(discourse))
         elif narrative.get('check'):
             reason = narrative_verify.fallback_reason(narrative['check'])
             if reason:
@@ -3106,6 +3167,7 @@ class Analyzer:
         audit = self._audit(requests)
         return self._safe({
             'title': '多文献横向比较', 'kind': 'batch', 'sections': sections,
+            'narrative_plan': narrative.get('plan') or {},
             'coverage': 'mixed', 'cards': copy.deepcopy(cards), 'source_keys': source_keys,
             'dimensions': [d['name'] for d in dimensions],
             'matrix': {'dimensions': dimensions, 'cells': matrix_cells},
