@@ -164,6 +164,36 @@ def test_a_salvaged_plan_passes_validation_on_what_remains():
     assert np.validate(repaired, ['s1.c1'])['ok'] is True
 
 
+def test_a_paragraph_lands_where_most_of_its_claims_are_not_where_its_first_ref_is():
+    """Measured 2026-12-11 on the SEIR paper: the report's opening paragraph —
+    which states the paper's aim — was filed under 「结构之外的必要核对」,
+    because that catch-all section's claim happened to be the first ref in its
+    list. A catch-all collects unrelated claims, so "first ref" is not evidence
+    of what a paragraph is about.
+    """
+    from paper_roulette.analysis import _attach_paragraphs
+    sections = [{'heading': '论文的目标', 'claims': [{}, {}]},
+                {'heading': '结构之外的必要核对', 'claims': [{}]}]
+    paragraphs = [{'text': '这一段的主题是论文的目标。' * 3,
+                   'claim_refs': ['s3.c1', 's1.c1', 's1.c2']}]
+    out = _attach_paragraphs(sections, paragraphs)
+    assert 'paragraphs' not in out[1]
+    assert out[0]['paragraphs'][0]['text'].startswith('这一段的主题是论文的目标')
+
+
+def test_a_paragraph_follows_its_beats_section_when_a_plan_says_so():
+    """The plan already recorded where the report is; that beats any count."""
+    from paper_roulette.analysis import _attach_paragraphs
+    sections = [{'heading': 'A', 'claims': [{}]},
+                {'heading': 'B', 'claims': [{}]}]
+    plan = {'beats': [{'id': 'b1', 'purpose': 'p', 'claims': ['s2.c1']}]}
+    out = _attach_paragraphs(
+        sections, [{'beat': 'b1', 'text': '一段论述，长度足够。',
+                    'claim_refs': ['s1.c1']}], plan)
+    assert 'paragraphs' not in out[0]
+    assert out[1]['paragraphs'][0]['text'] == '一段论述，长度足够。'
+
+
 def test_the_planner_salvages_instead_of_clearing_beats():
     """Pinned at the call site: clearing `beats` is the defect, not a detail."""
     from paper_roulette.analysis import Analyzer

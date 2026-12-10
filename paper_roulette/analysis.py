@@ -382,7 +382,8 @@ def _attach_by_home(sections: list, paragraphs: list,
     return out
 
 
-def _attach_paragraphs(sections: list, paragraphs: list) -> list:
+def _attach_paragraphs(sections: list, paragraphs: list,
+                       plan: dict | None = None) -> list:
     """Place written paragraphs into the sections they belong to.
 
     Paragraphs are not a parallel view of the claims — they are the readable
@@ -392,11 +393,20 @@ def _attach_paragraphs(sections: list, paragraphs: list) -> list:
     Where a paragraph lands
     -----------------------
 
-    On the section holding the first claim it cites. A paragraph that draws on
-    claims from two sections belongs, awkwardly, in one of them; the first is
-    chosen because that is where the reader meets the argument. The paragraph
-    keeps its full `claim_refs`, so the cross-section references are still
-    visible.
+    On the section holding the **most** of its claims, not the first one.
+
+    "First" was the original rule and it was wrong in a way that showed on the
+    first real report: a paragraph whose ref list began with a claim from the
+    catch-all 「结构之外的必要核对」 section was filed there, even though the
+    paragraph was the report's opening statement of the paper's aim. A catch-all
+    section collects unrelated claims, so a paragraph touching one of them looks
+    like it belongs to a section that is about something else. Counting, with
+    ties going to the earlier section, keeps a paragraph with the section that
+    shares most of its evidence.
+
+    The plan's own ordering wins where it can. A beat knows which section the
+    report is at; that is a better answer than any count, and it is already
+    recorded.
 
     A paragraph whose claims cannot be found anywhere is dropped rather than
     placed arbitrarily — the verifier should have caught that, and if it did not,
@@ -412,12 +422,35 @@ def _attach_paragraphs(sections: list, paragraphs: list) -> list:
         for claim_index, _claim in enumerate(section.get('claims') or [], 1):
             home['s%d.c%d' % (index + 1, claim_index)] = index
 
+    # Where each beat's paragraph should go, when a plan is available: the
+    # section whose claims the beat draws on most.
+    beat_target: dict[str, int] = {}
+    if isinstance(plan, dict):
+        for beat in plan.get('beats') or []:
+            if not isinstance(beat, dict):
+                continue
+            tally: dict[int, int] = {}
+            for ref in beat.get('claims') or []:
+                key = str(ref)
+                if key in home:
+                    tally[home[key]] = tally.get(home[key], 0) + 1
+            if tally:
+                beat_target[str(beat.get('id') or '')] = max(
+                    tally.items(), key=lambda row: (row[1], -row[0]))[0]
+
     placed: dict[int, list[dict]] = {}
     for paragraph in paragraphs:
         if not isinstance(paragraph, dict):
             continue
         refs = [str(ref) for ref in (paragraph.get('claim_refs') or [])]
-        target = next((home[ref] for ref in refs if ref in home), None)
+        tally: dict[int, int] = {}
+        for ref in refs:
+            if ref in home:
+                tally[home[ref]] = tally.get(home[ref], 0) + 1
+        target = beat_target.get(str(paragraph.get('beat') or ''))
+        if target is None:
+            target = max(tally.items(), key=lambda row: (row[1], -row[0]))[0] \
+                if tally else None
         if target is None:
             continue
         placed.setdefault(target, []).append({
@@ -1992,7 +2025,8 @@ class Analyzer:
              'ledger': ledger, 'source_keys': [key]},
             requests, warnings)
         if narrative.get('paragraphs'):
-            sections = _attach_paragraphs(sections, narrative['paragraphs'])
+            sections = _attach_paragraphs(
+                sections, narrative['paragraphs'], narrative.get('plan'))
         elif narrative.get('check'):
             # Prose was attempted and rejected. Say so, so the reader knows the
             # claim list is a fallback rather than the intended form.
