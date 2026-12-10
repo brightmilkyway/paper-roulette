@@ -187,9 +187,25 @@ def test_malformed_input_does_not_raise():
 # --- wired into the batch path ----------------------------------------------
 
 def test_the_batch_path_runs_the_second_layer():
+    """Detection lives in the narrative method, which may also act on it.
+
+    The caller used to detect as well, which meant two runs could disagree and
+    the caller's had no access to whether a re-plan had happened. The assessment
+    is made once, where the decision to re-plan is also made.
+    """
     from paper_roulette.analysis import Analyzer
-    source = inspect.getsource(Analyzer._synthesize)
-    assert 'discourse_variety.assess' in source
-    # It reports; it does not rewrite. Rewriting is the surface layer's job and
-    # is the wrong tool for an organisational problem.
-    assert 'discourse_variety.advice' in source
+    narrative = inspect.getsource(Analyzer._narrative_for_batch)
+    assert 'discourse_variety.assess' in narrative
+    # It acts on the finding, not just reports it.
+    assert 'replan_narrative_batch' in narrative
+    # And the report still surfaces the finding and the advice.
+    caller = inspect.getsource(Analyzer._synthesize)
+    assert "narrative.get('discourse')" in caller
+    assert 'discourse_variety.advice' in caller
+
+
+def test_a_replan_is_only_kept_if_it_actually_helps():
+    """A second draft with the same shape is not an improvement."""
+    from paper_roulette.analysis import Analyzer
+    source = inspect.getsource(Analyzer._narrative_for_batch)
+    assert "len(retry_discourse['findings']) < len(discourse['findings'])" in source

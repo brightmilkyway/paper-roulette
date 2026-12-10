@@ -2375,6 +2375,42 @@ class Analyzer:
         return narrative_verify.check_paragraphs(
             paragraphs, plan, claims, paper_of_claim)
 
+
+    def replan_narrative_batch(self, cards: list, comparability: object,
+                               dimensions: list, conflicts: object,
+                               findings: list, requests: list[dict],
+                               warnings: list[str] | None = None) -> dict:
+        """Plan again, given what was wrong with the first attempt.
+
+        The finding is passed as text rather than as a category name, because
+        what the planner needs is the specific complaint — "paragraphs 1 to 3
+        each cover one paper" — not a label it has to interpret.
+        """
+        data = narrative_prompts.plan_data_batch(
+            cards, comparability, dimensions, conflicts)
+        plan = narrative_plan.empty_plan()
+        plan['mode'] = 'batch'
+        if not data.get('claims'):
+            return plan
+        problem = '；'.join(str(item) for item in (findings or [])[:4])
+        data['previous_attempt_problem'] = problem
+        try:
+            raw = self._call('narrative:replan', data,
+                             narrative_prompts.REPLAN_TASK.replace(
+                                 '{problem}', problem),
+                             requests, max_tokens=5000)
+        except AnalysisError as exc:
+            plan['warnings'].append('重新规划未完成（%s）。' % str(exc)[:120])
+            return plan
+        plan = _merge_plan(plan, raw)
+        known = {row['id'] for row in data.get('claims') or []}
+        check = narrative_plan.validate(plan, known)
+        plan['warnings'].extend(check['warnings'])
+        if not check['ok']:
+            plan['warnings'].extend(check['problems'])
+            plan['beats'] = []
+        return plan
+
     def _narrative_for_batch(self, cards: list, comparability: object,
                              dimensions: list, conflicts: object,
                              sections: list, requests: list[dict],
@@ -2422,7 +2458,46 @@ class Analyzer:
         # rejecting the whole report over one bad paragraph threw away prose
         # that was correct.
         kept = narrative_verify.keep_good(paragraphs, check)
-        return {'paragraphs': kept, 'plan': plan, 'check': check, 'home': home}
+
+        # The organisation check, and one attempt at acting on it.
+        #
+        # `prose_variety` looks for repeated wording and rewrites it. This looks
+        # for a repeated *organisation* — consecutive paragraphs each on one
+        # paper, or several doing the same job — and rewording cannot fix that:
+        # a walk-through reworded is a walk-through in better sentences.
+        #
+        # So when it fires, the plan is made again with the finding as input and
+        # the paragraphs are written once more. One attempt only: a second round
+        # would double the cost of every bad report on the chance that the
+        # planner changes its approach, and the finding is reported either way.
+        discourse = discourse_variety.assess(
+            {'sections': _attach_paragraphs_batch(sections, kept, home)}, plan)
+        replanned = False
+        if discourse['findings']:
+            alternative = self.replan_narrative_batch(
+                cards, comparability, dimensions, conflicts,
+                discourse['findings'], requests, warnings)
+            if alternative.get('beats'):
+                retry = self.write_narrative(alternative, table, requests, warnings)
+                if retry:
+                    retry_check = self.verify_narrative(
+                        retry, alternative, table, paper_of_claim)
+                    if retry_check.get('ok'):
+                        retry_kept = narrative_verify.keep_good(retry, retry_check)
+                        retry_discourse = discourse_variety.assess(
+                            {'sections': _attach_paragraphs_batch(
+                                sections, retry_kept, home)},
+                            alternative)
+                        # Adopt the new version only if it is actually less
+                        # repetitive. A re-plan that produces the same shape is
+                        # a second draft, not an improvement, and keeping it
+                        # would trade verified prose for an equal one.
+                        if len(retry_discourse['findings']) < len(discourse['findings']):
+                            plan, kept, check = alternative, retry_kept, retry_check
+                            discourse = retry_discourse
+                            replanned = True
+        return {'paragraphs': kept, 'plan': plan, 'check': check, 'home': home,
+                'discourse': discourse, 'replanned': replanned}
 
     def _narrative_for_card(self, card: dict, requests: list[dict],
                             warnings: list[str]) -> dict:
@@ -3143,19 +3218,22 @@ class Analyzer:
             sections = _attach_paragraphs_batch(
                 sections, narrative['paragraphs'], narrative.get('home'))
             warnings.append('本次报告按论述组织呈现；每段可展开查看它依据的论断与原文证据。')
-            # Second layer: the organisation, not the wording. The surface
-            # check above catches a repeated sentence; this catches a report
-            # that walks through the papers one at a time in varied prose —
-            # which is what the four-paper synthesis did after its wording was
-            # fixed. It only reports: rewording a walk-through produces a
-            # walk-through in better sentences, so the fix is a new plan and
-            # this is the finding that would ask for one.
-            discourse = discourse_variety.assess(
-                {'sections': sections}, narrative.get('plan'))
-            for finding in discourse['findings']:
+            # Second layer: the organisation, not the wording. The surface check
+            # above catches a repeated sentence; this catches a report that
+            # walks through the papers one at a time in varied prose.
+            #
+            # The assessment comes back from the narrative method rather than
+            # being recomputed here, because that method may have re-planned and
+            # rewritten on the strength of it. Detecting again would report on
+            # the first attempt while the reader is looking at the second.
+            discourse = narrative.get('discourse') or {}
+            for finding in discourse.get('findings') or []:
                 warnings.append('论述组织检查：' + finding)
-            if discourse['findings']:
-                warnings.append(discourse_variety.advice(discourse))
+            if discourse.get('findings'):
+                if narrative.get('replanned'):
+                    warnings.append('已按论述组织检查的结果重新规划并重写了一次。')
+                else:
+                    warnings.append(discourse_variety.advice(discourse))
         elif narrative.get('check'):
             reason = narrative_verify.fallback_reason(narrative['check'])
             if reason:
