@@ -273,9 +273,9 @@ def narrative_sections(plan: dict, paragraphs: list, cards: list,
     papers. There is no honest answer to "which dimension is this paragraph in",
     and the previous attempt produced one anyway: it mapped each paper's claims
     onto dimensions by `cursor % len(sections)`, an arithmetic accident that put
-    `DA2019:s5.c2` under 「证据缺口与待解问题」 when its own paper's section 5 is
-    about Vierthaler's PCA. The heading then described something the paragraph
-    was not about.
+    a claim from one paper's own section 5 under 「证据缺口与待解问题」 when that
+    section is about Vierthaler's PCA. The heading then described something the
+    paragraph was not about.
 
     So the argument gets its own sections, named for what each part does — the
     plan already said what that is. The dimension sections stay below as the
