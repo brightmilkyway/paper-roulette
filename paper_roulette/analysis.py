@@ -1397,12 +1397,43 @@ class Analyzer:
                         raw = choice['message']['content']
                         if not isinstance(raw, str):
                             raise ValueError
-                        parsed = json.loads(raw, parse_constant=lambda value: (_ for _ in ()).throw(ValueError()))
+                        try:
+                            parsed = json.loads(raw, parse_constant=lambda value: (_ for _ in ()).throw(ValueError()))
+                        except ValueError:
+                            # A malformed answer is not a truncated one, and the
+                            # two need different recoveries: a length-stopped
+                            # answer has to be asked for in smaller pieces,
+                            # whereas a syntax error has to be asked for *again*
+                            # — splitting changes nothing, because the same
+                            # request produces the same bad byte.
+                            #
+                            # Only a syntax slip is retried. An answer that parses
+                            # but has the wrong shape is not a re-roll candidate:
+                            # the model understood the request and answered
+                            # something else, and asking again usually repeats it.
+                            #
+                            # Measured 2026-12-11 on a real paper: the extraction
+                            # answer carried `"page":9"`, one stray quote, and
+                            # arrived with finish_reason stop. It was labelled
+                            # truncated, so the caller's only recovery — split the
+                            # chunk and retry — did nothing for a one-page chunk,
+                            # and a 300-second analysis died on one character.
+                            entry['error'] = 'malformed_json'
+                            if attempt == 0:
+                                time.sleep(0.25)
+                                continue
+                            raise AnalysisError(
+                                'AI 未返回合法完整 JSON object；未采用不可验证结果。',
+                                code='malformed') from None
                         if not isinstance(parsed, dict):
                             raise ValueError
                     except (ValueError, KeyError, IndexError, TypeError, UnicodeError):
+                        # An answer that parses but has the wrong shape. Not
+                        # re-rolled: the model understood the request and answered
+                        # something else, so asking again usually repeats it. The
+                        # syntax-error branch above is the one that is retried.
                         raise AnalysisError('AI 未返回合法完整 JSON object；未采用不可验证结果。',
-                                            code='truncated') from None
+                                            code='malformed') from None
                     return parsed
                 except (httpx.TimeoutException, httpx.NetworkError):
                     entry['error'] = 'network_or_timeout'
@@ -1836,8 +1867,12 @@ class Analyzer:
                 return [extract_one(chunk, label)]
             except AnalysisError as exc:
                 # A length-stopped answer is incomplete, so split the segment and
-                # retry rather than adopting a truncated extraction.
-                if getattr(exc, 'code', None) != 'truncated' or len(chunk) < 2 or depth >= 4:
+                # retry rather than adopting a truncated extraction. A malformed
+                # answer on a long chunk is worth the same treatment: `_call`
+                # already re-asked twice, so a second failure suggests the chunk
+                # is asking for more output than the model can keep well-formed.
+                if getattr(exc, 'code', None) not in ('truncated', 'malformed') \
+                        or len(chunk) < 2 or depth >= 4:
                     raise
                 warnings.append('分段 %s 的模型输出达到长度上限，已拆成两段重试。' % label)
                 middle = len(chunk) // 2

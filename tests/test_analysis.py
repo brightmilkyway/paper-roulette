@@ -372,6 +372,14 @@ def test_timeout_retries_once_with_safe_audit(settings, monkeypatch):
 
 @pytest.mark.parametrize('mode', ['invalid_json', 'array', 'truncated', 'bad_schema', 'huge'])
 def test_bad_model_response_rejected_without_repair_loop(settings, mode):
+    """No stage keeps asking until the answer improves.
+
+    The one exception is a JSON *syntax* slip, which is re-rolled once: measured
+    2026-12-11, an extraction answer arrived complete and well-formed except for
+    a single stray quote (`"page":9"`), and rejecting it outright killed a
+    300-second analysis. An answer that parses but has the wrong shape is not
+    re-rolled — the model understood the request and answered something else.
+    """
     calls = []
 
     def handler(request):
@@ -388,8 +396,50 @@ def test_bad_model_response_rejected_without_repair_loop(settings, mode):
 
     with pytest.raises(AnalysisError) as caught:
         analyzer(handler).analyze(paper(), evidence())
+    assert len(calls) == (2 if mode == 'invalid_json' else 1)
+    assert len(caught.value.audit['requests']) == len(calls)
+
+
+def test_a_json_syntax_slip_is_retried_once_at_the_call(settings):
+    """Measured 2026-12-11: an extraction answer was complete but carried one
+    stray quote (`"page":9"`). It arrived with finish_reason stop, so it was
+    labelled truncated, and the caller's only recovery — split the chunk — did
+    nothing for a one-page chunk. A 300-second analysis died on one character.
+
+    Tested at `_call`, where the retry lives: the bad answer is re-rolled, never
+    salvaged or repaired.
+    """
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        if len(calls) == 1:
+            bad = '{"claims":[{"text":"x","kind":"source","evidence":[{"key":"A","page":9","quote":"q"}]}]}'
+            return httpx.Response(200, json={'choices': [
+                {'finish_reason': 'stop', 'message': {'content': bad}}]})
+        return response({'ok': True})
+
+    requests = []
+    result = analyzer(handler)._call('extract:1', {'x': 1}, 'task', requests)
+    assert result == {'ok': True}
+    assert len(calls) == 2
+    assert requests[0]['error'] == 'malformed_json'
+    assert requests[1].get('error') is None
+
+
+def test_a_wrong_shaped_answer_is_not_retried(settings):
+    """It parses; the model answered a different question. Asking again repeats it."""
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, json={'choices': [
+            {'finish_reason': 'stop', 'message': {'content': '[]'}}]})
+
+    requests = []
+    with pytest.raises(AnalysisError):
+        analyzer(handler)._call('extract:1', {'x': 1}, 'task', requests)
     assert len(calls) == 1
-    assert len(caught.value.audit['requests']) == 1
 
 
 def test_audit_redacts_provider_echo_and_input_secret(settings):
