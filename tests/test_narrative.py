@@ -312,6 +312,54 @@ def test_a_gap_marked_as_a_gap_passes():
     assert check['ok'] is True
 
 
+def test_a_gap_qualified_in_the_next_sentence_is_not_a_dropped_gap():
+    """Measured 2026-12-11 on jcls-4754: a paragraph asserted a figure and then
+    qualified it in the next sentence. The check looked only at the assertion
+    and reported the uncertainty as dropped. It had not been.
+
+    Writers put the qualification beside the assertion, so the check reads a
+    neighbourhood rather than one sentence.
+    """
+    text = ('俄语的嵌入判别力被压到随机水平，意大利语则仍显著高于随机，约为随机的4.6–4.9倍。'
+            '需要说明的是，这一组倍数与随机水平的界定依赖置换检验，具体数值应回原文核对。')
+    check = nv.check_paragraphs([{'beat': 'b1', 'text': text, 'claim_refs': ['s1.c1']}],
+                                plan_with(beat()),
+                                {'s1.c1': claim(kind='uncertain',
+                                                text='俄语降至随机水平而意大利语仍约4.6–4.9倍，'
+                                                     '具体数值未在所给逐字引文中出现。')})
+    assert check['ok'] is True, check['problems']
+
+
+def test_declining_to_assert_counts_as_keeping_the_uncertainty():
+    """「并不等于」 keeps a claim a gap as much as 「待核」 does."""
+    check = nv.check_paragraphs(
+        [prose(text='探针结果只说明哪些属性可解码，并不等于说明嵌入只编码了这些属性，'
+                    '这一点仍需进一步检验才能确认。')],
+        plan_with(beat()), {'s1.c1': claim(kind='uncertain')})
+    assert check['ok'] is True, check['problems']
+
+
+def test_a_gap_written_as_settled_is_still_rejected():
+    """Widening the markers must not weaken the check it exists for."""
+    check = nv.check_paragraphs(
+        [prose(text='这个结论已经确立，材料支持得很充分，没有任何疑问存在于此。')],
+        plan_with(beat()), {'s1.c1': claim(kind='uncertain')})
+    assert check['ok'] is False
+    assert any('不确定性标记被删掉了' in p for p in check['problems'])
+
+
+def test_the_writer_is_told_how_to_mark_an_uncertain_claim():
+    """The check accepts a fixed set of phrasings; the writer has to know that.
+
+    Before this, the prompt said only 「保留不确定性」 and the check looked for
+    specific words — so whether a correct paragraph survived depended on the
+    writer happening to choose one of them.
+    """
+    from paper_roulette import narrative_prompts as npr
+    assert '待核' in npr.WRITE_TASK
+    assert '会被整体退回' in npr.WRITE_TASK
+
+
 def test_a_heading_in_disguise_is_rejected():
     check = nv.check_paragraphs([prose(text='太短。')], plan_with(beat()),
                                 {'s1.c1': claim()})

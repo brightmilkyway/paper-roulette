@@ -52,9 +52,23 @@ SOURCE_VOICE = (
 
 #: Phrases that mark a claim as not settled. A paragraph citing an `uncertain`
 #: claim has to keep one of these; dropping it turns a gap into a finding.
+#:
+#: The list covers both ways a writer hedges: by naming the uncertainty
+#: (「待核」「材料不足」) and by declining to assert (「并不等于」「尚不能」).
+#: Only the first kind was listed at first, and it rejected three correct
+#: paragraphs on a real paper — measured 2026-12-11, jcls-4754: one wrote
+#: 「具体数值应回原文核对」, one 「探针只说明哪些属性可解码，并不等于说明嵌入只
+#: 编码了这些属性」. Both keep the claim a gap; neither uses a listed word. The
+#: check was measuring vocabulary rather than whether the uncertainty survived.
+#:
+#: Widening it does not weaken it: the check still fails a paragraph that states
+#: an `uncertain` claim as settled, which is the failure it exists to catch.
 UNCERTAINTY_MARKERS = (
     '不确定', '无法判断', '材料不足', '未见', '尚不清楚', '有待', '待核',
     '存疑', '不足以', '没有说明', '未报告', '无法核实', '可能', '或许',
+    # Declining to assert, which is the same act as naming the gap.
+    '并不等于', '不等于', '尚不能', '不能确定', '无法确定', '应回原文核对',
+    '需回原文', '回到原文核对', '仅供参考',
 )
 
 #: Qualifiers that must survive compression. If the cited claim carries one and
@@ -91,6 +105,25 @@ def _sentence_about(text: str, claim_text: str, min_overlap: int = 3) -> str:
     judgement, since guessing which sentence to check would produce findings
     about the wrong sentence.
     """
+    return _region_about(text, claim_text, min_overlap=min_overlap, window=0)
+
+
+def _region_about(text: str, claim_text: str, min_overlap: int = 3,
+                  window: int = 1) -> str:
+    """The sentence carrying a claim, plus its immediate neighbours.
+
+    Checking the single nearest sentence was too narrow. Measured 2026-12-11 on
+    jcls-4754: a paragraph asserted a figure and then qualified it in the next
+    sentence — 「……约为随机的4.6–4.9倍。需要说明的是……具体数值应回原文核对。」 —
+    and the check, looking only at the assertion, reported the uncertainty as
+    dropped. It had not been.
+
+    The window is one sentence each way, not the whole paragraph: a paragraph
+    citing one uncertain claim among several settled ones has no reason to hedge
+    throughout, which is why the scope was narrowed to a sentence in the first
+    place. Widening it to a neighbourhood keeps that property while allowing a
+    qualification to sit beside its assertion, which is where writers put it.
+    """
     if not claim_text:
         return ''
     # Compare on short character runs: the claim's own words are the signal.
@@ -98,15 +131,20 @@ def _sentence_about(text: str, claim_text: str, min_overlap: int = 3) -> str:
     pieces = {piece for piece in pieces if len(piece) == 4}
     if not pieces:
         return ''
-    best = ''
+    sentences = [s for s in re.split(r'(?<=[。！？；])', text) if s.strip()]
+    if not sentences:
+        return ''
+    best_index = -1
     best_score = 0
-    for sentence in re.split(r'[。！？；]', text):
-        if not sentence.strip():
-            continue
+    for index, sentence in enumerate(sentences):
         score = sum(1 for piece in pieces if piece in sentence)
         if score > best_score:
-            best, best_score = sentence, score
-    return best if best_score >= min_overlap else ''
+            best_index, best_score = index, score
+    if best_index < 0 or best_score < min_overlap:
+        return ''
+    low = max(0, best_index - window)
+    high = min(len(sentences), best_index + window + 1)
+    return ''.join(sentences[low:high])
 
 
 def check_paragraphs(paragraphs: object, plan: object, claims: dict,
@@ -278,7 +316,7 @@ def _check_claims_used(label: str, text: str, refs: list[str], table: dict,
         # positive, which drops a paragraph, rather than a false negative, which
         # presents a gap as a finding.
         if kind == 'uncertain':
-            sentence = _sentence_about(normalized, str(claim.get('text') or ''))
+            sentence = _region_about(normalized, str(claim.get('text') or ''), window=1)
             scope = sentence or normalized
             if not _has_any(scope, UNCERTAINTY_MARKERS):
                 problems.append(
@@ -290,7 +328,7 @@ def _check_claims_used(label: str, text: str, refs: list[str], table: dict,
         # when it can be found, the paragraph otherwise.
         claim_text = str(claim.get('text') or '')
         if _has_any(claim_text, QUALIFIERS):
-            sentence = _sentence_about(normalized, claim_text) or normalized
+            sentence = _region_about(normalized, claim_text, window=1) or normalized
             if not _has_any(sentence, QUALIFIERS):
                 warnings.append(
                     '%s 引用的论断带限定条件（「%s」），正文里没看到对应的限定。'
