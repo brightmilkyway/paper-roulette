@@ -93,7 +93,36 @@ FIELDS = (
      'help': '应用回答在哪个端口。改了要重启；启动脚本会用它。'},
     {'key': 'app.demo', 'env': 'PAPER_ROULETTE_DEMO', 'live': False,
      'group': '数据与导出', 'label': '演示模式', 'kind': 'bool',
-     'help': '用合成数据替换真实库，截图与演示时用。'}
+     'help': '用合成数据替换真实库，截图与演示时用。'},
+    # --- scale -------------------------------------------------------------
+    #
+    # Three knobs, not twenty. Each stage has its own output budget and they are
+    # genuinely different sizes — an extraction answer is a long list, a
+    # boundary check is a few fields — so they are scaled together rather than
+    # offered as twenty numbers, which would be a config file with a form on it.
+    #
+    # Leaving a box empty uses the default. Typing 0 removes that limit. The two
+    # are different actions and the help text says so, because "clear it to undo"
+    # and "set it to zero to lift the ceiling" are easy to confuse.
+    {'key': 'limits.source_chars', 'env': 'PAPER_ROULETTE_SOURCE_CHARS', 'live': True,
+     'group': '规模与上限', 'label': '单篇原文字符上限', 'kind': 'text',
+     'placeholder': '90000',
+     'help': '一篇论文最多读多少字符。默认 90000；实测语料里最长的一篇 81730，'
+             '所以默认值没有截断过。书稿或长论文可调大，代价是抽取分片变多、耗时变长。'
+             '填 0 = 不限。'},
+    {'key': 'limits.input_chars', 'env': 'PAPER_ROULETTE_INPUT_CHARS', 'live': True,
+     'group': '规模与上限', 'label': '单次请求字符上限', 'kind': 'text',
+     'placeholder': '16000',
+     'help': '一次请求最多发多少字符。这是一道闸：超了会在本地拒绝并告诉你，'
+             '而不是发出去被服务端悄悄截断。填 0 会撤掉这道闸，'
+             '超长请求将直接发出——返回什么由服务商决定，'
+             '包括「截断了但还能解析」因而被当成功结果采用的那种答案。'},
+    {'key': 'limits.output_tokens', 'env': 'PAPER_ROULETTE_OUTPUT_TOKENS', 'live': True,
+     'group': '规模与上限', 'label': '输出长度倍数', 'kind': 'text',
+     'placeholder': '1.0',
+     'help': '各阶段输出上限的倍数。默认 1.0。实测这些上限从没被用满过'
+             '（写作阶段用掉 8000 里的 935–1511），所以调大通常不会让报告变长；'
+             '报告偏短另有原因。填 0 = 不限，由服务商决定。'}
 )
 
 FIELD_BY_KEY = {field['key']: field for field in FIELDS}

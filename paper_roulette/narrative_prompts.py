@@ -126,7 +126,8 @@ REPLAN_TASK = (
     '"after":"then","ends_with":"…"}],"uncertainties":["…"],"limitations":["…"]}')
 
 
-def plan_data_single(card: object, limit_claims: int = 60) -> dict:
+def plan_data_single(card: object, limit_claims: int | None = None,
+                     budget: int | None = None) -> dict:
     """The material a single-paper planner reads.
 
     Everything here already exists in the analysis output. Nothing is
@@ -144,7 +145,18 @@ def plan_data_single(card: object, limit_claims: int = 60) -> dict:
     Claims that cannot be cited are still counted and reported, so the planner
     knows material exists but is unavailable rather than believing the paper had
     less in it than it did.
+
+    The claim cap and the text length are not constants. Measured 2026-12-11:
+    a single paper produced 28–31 claims averaging 61–67 characters — under
+    2,100 characters in total — so a cap of 60 claims and a 400-character
+    limit never bound, and the planner genuinely saw everything. Making them
+    follow the ceiling costs nothing here and stops them becoming the next
+    hidden cap on a longer paper.
     """
+    if limit_claims is None:
+        limit_claims = 400
+    if budget is None:
+        budget = _plan_budget()
     card = card if isinstance(card, dict) else {}
     table = narrative_plan.claims_by_id(card)
     claims = []
@@ -166,7 +178,7 @@ def plan_data_single(card: object, limit_claims: int = 60) -> dict:
             'text': str(claim.get('text') or '')[:400],
             'has_verified_evidence': bool(evidence),
         })
-    return {
+    payload = {
         'title': str(card.get('title') or '')[:200],
         'kind': card.get('kind'),
         'coverage': card.get('coverage'),
@@ -179,10 +191,23 @@ def plan_data_single(card: object, limit_claims: int = 60) -> dict:
         'warnings': [str(w)[:160] for w in (card.get('warnings') or [])[:6]],
     }
 
+    # Same shrink-until-it-fits shape as the batch payload, and the same reason
+    # for having no fixed count: the character budget is what the request costs.
+    # The text steps start longer here because a single paper's claims are short
+    # (measured: 61–67 characters on average), so shortening them first would
+    # discard wording while there was still room for all of them.
+    for text_limit in (400, 320, 260, 200, 150, 110, 80, 60):
+        for claim in payload['claims']:
+            claim['text'] = claim['text'][:text_limit]
+        if len(json.dumps(payload, ensure_ascii=False)) <= budget:
+            break
+        while payload['claims'] and len(json.dumps(payload, ensure_ascii=False)) > budget:
+            payload['claims'] = payload['claims'][:-1]
+    return payload
+
 
 def plan_data_batch(cards: list, comparability: object, dimensions: list,
-                    conflicts: object, limit_claims: int = 80,
-                    budget: int = 12000) -> dict:
+                    conflicts: object, budget: int | None = None) -> dict:
     """The material a cross-paper planner reads.
 
     Trimmed to a character budget, because the planner's request has a ceiling
@@ -191,11 +216,35 @@ def plan_data_batch(cards: list, comparability: object, dimensions: list,
     the task, so the request was refused outright and the report fell back to
     the claim list with no plan at all.
 
+    The budget is derived from that ceiling rather than fixed, because the two
+    are the same number seen from two sides. Measured 2026-12-11: with the
+    budget hardcoded at 12,000 a four-paper batch was handed 24 of its 110
+    claims, and the plan it produced covered 15% of the material — the paragraphs
+    were short because the planner had been given almost nothing to plan with.
+    A fixed budget under a configurable ceiling is the same defect as a fixed
+    ceiling: raising the setting would have changed nothing here.
+
     Trimming order matters. The comparability judgement and the conflict
     verdicts are the *decisions* the planner reasons from, so they are kept in
     full; claims are shortened first, then dropped from the tail, because a
     plan needs some claims but does not need every one.
+
+    There is deliberately no separate cap on the *number* of claims. There was
+    one (80), and it would have become the next hidden ceiling: a budget large
+    enough for 200 short claims would still have stopped at 80, so raising the
+    setting would once again have bought nothing. The character budget is the
+    single binding constraint, because characters are what the request costs.
+
+    Measured 2026-12-11 on the four-paper scenario: the papers hold 110 claims,
+    30 of which fail verbatim verification and are not citable, and the default
+    ceiling now offers all 80 of the rest — up from 24 before this change.
     """
+    if budget is None:
+        # Leave room for the system prompt, the task and the JSON envelope. The
+        # caller passes its resolved ceiling; the default matches the shipped
+        # one so a caller that passes nothing behaves as before.
+        budget = _plan_budget()
+
     papers = []
     for card in cards or []:
         if not isinstance(card, dict):
@@ -260,12 +309,8 @@ def plan_data_batch(cards: list, comparability: object, dimensions: list,
     claims: list[dict] = []
     for depth in range(max((len(rows) for rows in tables), default=0)):
         for rows in tables:
-            if len(claims) >= limit_claims:
-                break
             if depth < len(rows):
                 claims.append(rows[depth])
-        if len(claims) >= limit_claims:
-            break
 
     payload = {
         'papers': papers,
@@ -277,13 +322,48 @@ def plan_data_batch(cards: list, comparability: object, dimensions: list,
     }
 
     # Shrink until it fits: first the claim texts, then the claim count.
-    for text_limit, keep in ((260, 80), (180, 60), (120, 40), (90, 24)):
+    #
+    # The keep values are upper bounds only. The character budget is the real
+    # constraint, and each step keeps as many claims as that budget allows — a
+    # fixed count here would be the hidden cap this function just removed.
+    for text_limit in (260, 180, 120, 90, 70, 60):
         for claim in payload['claims']:
             claim['text'] = claim['text'][:text_limit]
-        payload['claims'] = payload['claims'][:keep]
         if len(json.dumps(payload, ensure_ascii=False)) <= budget:
             break
+        # Still too long with the text shortened: drop claims from the tail,
+        # preserving the round-robin order so every paper keeps a share.
+        while payload['claims'] and len(json.dumps(payload, ensure_ascii=False)) > budget:
+            payload['claims'] = payload['claims'][:-1]
     return payload
+
+
+def _plan_budget(resolved=None) -> int:
+    """How many characters a planner payload may occupy.
+
+    Derived from the request ceiling rather than fixed, so raising the ceiling
+    raises this too. The system prompt plus the longer of the two planner tasks
+    plus an envelope allowance comes off the top; what is left is the payload's
+    share.
+
+    A ceiling of 0 means no ceiling, and then the payload is not trimmed at all —
+    the same rule as everywhere else, so "remove the guard" does not leave one
+    trim loop quietly still enforcing the old default.
+
+    `resolved` lets a caller hand in the `Limits` object it already holds. That
+    matters: resolving again from the settings would let this budget and the
+    request guard disagree if the settings file changed mid-run.
+    """
+    from . import limits as limits_module
+    if resolved is None:
+        from . import analysis
+        resolved = limits_module.from_settings(analysis.settings.value_of)
+    ceiling = resolved.trimming_budget
+    if ceiling >= limits_module.NO_CEILING:
+        return limits_module.NO_CEILING
+    from . import analysis
+    overhead = len(analysis._SYSTEM) + max(len(BATCH_PLAN_TASK), len(SINGLE_PLAN_TASK)) + 400
+    return max(2_000, ceiling - overhead)
 
 
 def _evaluation_digest(evaluation: object) -> dict:
