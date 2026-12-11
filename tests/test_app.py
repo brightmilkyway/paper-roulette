@@ -1,3 +1,4 @@
+import json
 import time
 import pytest
 from fastapi.testclient import TestClient
@@ -149,3 +150,60 @@ def test_state_survives_reopen_and_interrupted_jobs(tmp_path):
     second = Store(path)
     assert second.feedback('AAAA0001')['note'] == 'Saved'
     assert second.job(id)['status'] == 'interrupted'
+
+
+# --- bringing your own API --------------------------------------------------
+#
+# The settings endpoints must go through `app.state.analyzer`, never construct
+# their own. Measured 2026-12-11: a version that called `Analyzer()` directly
+# made the settings page reach the **real** provider with the developer's own
+# credentials while a test run was nominally offline — it listed deepseek-flash
+# and deepseek-v4-pro in demo mode. The stub analyzer here stands in for that:
+# if either endpoint builds its own client, it will not see this stub.
+
+def test_the_settings_test_endpoint_does_not_build_its_own_client(client):
+    result = client.post('/api/settings/test', json={}).json()
+    # The stub is not a real Analyzer, so the honest answer is "not connected
+    # here" — and crucially, no network call was attempted.
+    assert result['ok'] is True
+    assert result['kind'] == 'demo'
+
+
+def test_the_model_list_endpoint_does_not_build_its_own_client(client):
+    result = client.get('/api/settings/models').json()
+    assert result['ok'] is False
+    assert result['models'] == []
+    # Says what to do instead, rather than reporting "no models".
+    assert '模型名' in result['message']
+
+
+def test_the_settings_page_offers_providers_to_choose_from(client):
+    data = client.get('/api/settings').json()
+    names = {row['name'] for row in data['providers']}
+    assert {'DeepSeek', 'OpenAI', 'Ollama（本机）'} <= names
+    # Every entry carries a base URL a person can paste, except the catch-all.
+    for row in data['providers']:
+        if row['id'] != 'custom':
+            assert row['path'].startswith('http'), row
+        assert row['note'], row
+
+
+def test_the_url_preview_shows_what_will_actually_be_requested(client):
+    """A wrong URL is the likeliest way someone's own key fails, and the answer
+    is a 404 that explains nothing. The path rule guesses; this makes the guess
+    checkable."""
+    for typed, want in (
+            ('https://api.deepseek.com', 'https://api.deepseek.com/v1/chat/completions'),
+            # The gateway's own version segment is kept, not replaced with /v1.
+            ('https://open.bigmodel.cn/api/paas/v4',
+             'https://open.bigmodel.cn/api/paas/v4/chat/completions')):
+        result = client.post('/api/settings/preview', json={'base_url': typed}).json()
+        assert result['ok'] is True, result
+        assert result['endpoint'] == want
+
+
+def test_the_url_preview_refuses_a_credential_in_the_address(client):
+    result = client.post('/api/settings/preview',
+                         json={'base_url': 'https://user:pass@example.com/v1'}).json()
+    assert result['ok'] is False
+    assert 'pass' not in json.dumps(result) or 'REDACTED' in json.dumps(result)

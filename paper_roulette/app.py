@@ -31,7 +31,7 @@ from . import export as export_module
 from .bridge import BridgeError, bridge_summary, review_question as bridge_review_question, validate_bridge
 from . import bridge_explore
 from .zotero import ZoteroGateway, IntegrationError
-from .analysis import Analyzer, AnalysisError
+from .analysis import Analyzer, AnalysisError, _base_url, _endpoint
 from . import document_profile
 from . import field_status
 from . import migrate
@@ -1230,25 +1230,73 @@ def create_app(gateway=None, analyzer=None, store=None):
         whether they typed them right; this answers that before they spend
         a long analysis finding out.
         """
-        try:
-            analyzer = Analyzer()
-        except Exception as exc:
-            return {'ok': False, 'message': '无法建立 AI 客户端：%s' % str(exc)[:200]}
+        # `app.state.analyzer`, not a fresh `Analyzer()`. In demo mode that is
+        # the DemoAnalyzer, and constructing a real one here made the settings
+        # page reach the **real** provider with the developer's own credentials
+        # — measured 2026-12-11: a test run listed deepseek-flash and
+        # deepseek-v4-pro while nominally offline.
+        analyzer = app.state.analyzer
+        if not isinstance(analyzer, Analyzer):
+            return {'ok': True, 'kind': 'demo',
+                    'message': '演示模式：不会真的连接 AI 服务。'}
         problem = getattr(analyzer._settings, 'problem', '')
         if problem:
             return {'ok': False, 'message': problem}
+        # `diagnose` first: it separates "the key is wrong" from "the address is
+        # wrong" from "the service is not running", which the call below can only
+        # report as a generic failure.
+        report = analyzer.diagnose()
+        if not report.get('ok'):
+            return report
         try:
             answer = analyzer.call_json(
                 '把下面这句话原样放进 JSON 的 echo 字段，不要做别的。',
                 {'sentence': '连接正常'}, stage='settings_test', max_tokens=200)
         except Exception as exc:
-            return {'ok': False, 'message': '调用失败：%s' % str(exc)[:300]}
+            report['ok'] = False
+            report['message'] = ('地址与密钥能被接受，但完成一次调用失败：%s'
+                                 % str(exc)[:200])
+            return report
         settings_now = analyzer._settings
-        return {'ok': True,
+        return {'ok': True, 'kind': 'ok', 'endpoint': report.get('endpoint'),
                 'message': '连接正常：%s / %s' % (settings_now.base_url, settings_now.model),
                 'model': settings_now.model,
                 'base_url': settings_now.base_url,
                 'echo': str((answer or {}).get('echo', ''))[:60]}
+
+    @app.get('/api/settings/models')
+    def settings_models():
+        """The models the configured endpoint offers, when it can be asked.
+
+        Best-effort: several OpenAI-compatible gateways have no `/models` route,
+        so an empty list means "could not ask" and the model field stays free
+        text. The page says so rather than presenting it as a failure.
+        """
+        analyzer = app.state.analyzer
+        if not isinstance(analyzer, Analyzer):
+            return {'ok': False, 'models': [],
+                    'message': '演示模式：不会真的连接 AI 服务，请直接填模型名。'}
+        return analyzer.list_models()
+
+    @app.post('/api/settings/preview')
+    def settings_preview(body: dict = Body(default={})):
+        """What request URL a base URL would actually produce.
+
+        The base-URL rule has to guess: some services want `/v1` in the path,
+        some already carry their own version segment (Zhipu's `/api/paas/v4`),
+        and Azure has no `/v1` at all and needs a query parameter. Showing the
+        resolved URL is what makes that guess checkable instead of mysterious —
+        a wrong URL is the most likely way someone's own key fails, and the
+        answer is a 404 that explains nothing.
+        """
+        base = str((body or {}).get('base_url') or '').strip()
+        if not base:
+            return {'ok': False, 'message': '还没有填服务地址。'}
+        try:
+            checked = _base_url(base)
+        except Exception as exc:
+            return {'ok': False, 'message': str(exc)[:200]}
+        return {'ok': True, 'base_url': checked, 'endpoint': _endpoint(checked)}
 
     @app.post('/api/topics')
     def save_topic(body: Topic):

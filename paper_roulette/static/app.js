@@ -58,8 +58,18 @@ async function renderSettings(){
   }).join('')}</section>`;
   $('#content').innerHTML=intro('SETTINGS','设置','这些是工具运行需要知道的东西。每个值后面写着它现在是从哪来的——环境变量、这一页，还是默认值。')
     +`<p class="helper">设置在 <span class="mono">${esc(data.path)}</span>${data.exists?'':'（还没有这个文件，保存后才会创建）'}。环境变量优先于这一页，所以命令行上临时指定的值不会被这里覆盖。</p>`
+    // The provider picker comes first because it is the common case: choosing a
+    // service fills the two boxes below, instead of asking someone to look up a
+    // base URL. Everything it fills stays editable.
+    +`<section class="box settings-group"><h2>接自己的 AI 服务</h2>
+      <p class="helper">工具默认借用 DeepSeek Harness 的凭据。没有装 DSH 的话，在这里填一个兼容 OpenAI 接口的服务即可，凭证只存在本机的 <span class="mono">config.json</span>。</p>
+      <div class="provider-row"><div class="setting-label"><label for="provider-pick">常用服务</label></div><div class="setting-input">
+        <select id="provider-pick"><option value="">— 选择一个来预填下面两项 —</option>${(data.providers||[]).map(p=>`<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('')}</select>
+        <p class="helper" id="provider-note"></p>
+      </div></div>
+    </section>`
     +data.groups.map(group).join('')
-    +`<section class="box"><div class="actions"><button id="save-settings" class="primary">保存设置</button><button id="test-settings" class="secondary">测试 AI 连接</button><button id="reload-settings" class="link-button">放弃改动</button></div><p class="helper" id="settings-status"></p></section>`
+    +`<section class="box"><div class="actions"><button id="save-settings" class="primary">保存设置</button><button id="test-settings" class="secondary">测试 AI 连接</button><button id="fetch-models" class="secondary">读取模型列表</button><button id="reload-settings" class="link-button">放弃改动</button></div><p class="helper" id="settings-status"></p><div id="model-list"></div></section>`
     // Index maintenance lives here rather than on the home page: it is
     // something you come and do, not something to start an exploration with.
     +`<section class="box recover-card" id="recover-card">
@@ -82,6 +92,79 @@ async function renderSettings(){
     if(result.needs_restart.length)notice(result.note+'（'+result.needs_restart.length+' 项需重启）');
     await renderSettings();
   });
+  // The resolved request URL, shown under the base-URL box. The path rule has
+  // to guess (see `_endpoint`), and this is what makes the guess checkable.
+  const baseInput=$('[data-setting="ai.base_url"]');
+  const preview=document.createElement('p');
+  preview.className='helper mono';
+  preview.id='endpoint-preview';
+  if(baseInput){
+    baseInput.parentNode.insertBefore(preview,baseInput.nextSibling);
+    const showPreview=async()=>{
+      const value=baseInput.value.trim();
+      if(!value){preview.textContent='';return;}
+      try{
+        const result=await api('/settings/preview',{base_url:value});
+        preview.textContent=result.ok?('实际会请求：'+result.endpoint):(result.message||'');
+        preview.classList.toggle('error',!result.ok);
+      }catch(error){preview.textContent='';}
+    };
+    baseInput.addEventListener('change',action(showPreview));
+    baseInput.addEventListener('blur',action(showPreview));
+    if(baseInput.value)await showPreview();
+  }
+  // Choosing a service fills the base URL and, when the service has one obvious
+  // default, the model name. Both stay editable: this is a shortcut for looking
+  // a URL up, not a mode that locks the fields.
+  const pick=$('#provider-pick');
+  if(pick)pick.onchange=action(async()=>{
+    const chosen=(data.providers||[]).find(p=>p.id===pick.value);
+    if(!chosen)return;
+    const base=$('[data-setting="ai.base_url"]'),model=$('[data-setting="ai.model"]');
+    // A value the user typed is not overwritten. Re-picking a provider is a way
+    // to see what to fill in, not a way to lose what is already there.
+    if(chosen.path&&base&&(!base.value||base.dataset.prefilled==='1')){
+      base.value=chosen.path;base.dataset.prefilled='1';
+    }
+    if(chosen.model&&model&&(!model.value||model.dataset.prefilled==='1')){
+      model.value=chosen.model;model.dataset.prefilled='1';
+    }
+    $('#provider-note').textContent=chosen.note||'';
+    const value=base?base.value.trim():'';
+    if(value){
+      const result=await api('/settings/preview',{base_url:value});
+      preview.textContent=result.ok?('实际会请求：'+result.endpoint):(result.message||'');
+      preview.classList.toggle('error',!result.ok);
+    }
+  });
+  const models=$('#fetch-models');
+  if(models)models.onclick=()=>{
+    const box=$('#model-list');
+    box.innerHTML='<p class="helper">正在读取…</p>';
+    // Not routed through `action`: a gateway that never answers must leave the
+    // button usable again, and the shared error handler would only put a notice
+    // at the top of the page while this box kept saying "正在读取…" forever.
+    $('#fetch-models').disabled=true;
+    api('/settings/models').then(result=>{
+      if(!result.ok||!(result.models||[]).length){
+        // An empty list is "could not ask", not "no models": several compatible
+        // gateways have no /models route. Saying which it is matters, because
+        // the fix is different.
+        box.innerHTML=`<p class="helper">${esc(result.message||'没读到模型列表。')}</p>`;
+        return;
+      }
+      box.innerHTML='<p class="helper">点一个填进「模型」框：</p><p class="model-chips">'
+        +result.models.map(m=>`<button class="chip" data-model="${esc(m)}">${esc(m)}</button>`).join('')
+        +'</p>';
+      $$('[data-model]',box).forEach(button=>button.onclick=()=>{
+        const target=$('[data-setting="ai.model"]');
+        if(target)target.value=button.dataset.model;
+        notice('已填入模型名：'+button.dataset.model);
+      });
+    }).catch(error=>{
+      box.innerHTML=`<p class="helper">读取失败：${esc(error.message)}。不影响调用，可以直接手填模型名。</p>`;
+    }).finally(()=>{$('#fetch-models').disabled=false;});
+  };
   $('#test-settings').onclick=action(async()=>{
     const status=$('#settings-status');status.textContent='正在测试…';
     const result=await api('/settings/test',{});

@@ -31,6 +31,7 @@ from . import narrative_prompts
 from . import narrative_verify
 from . import profile_evaluation
 from . import prose_variety
+from . import redact
 from . import relations
 from . import settings
 from . import limits
@@ -624,9 +625,45 @@ def _base_url(value: str) -> str:
 
 
 def _endpoint(base: str) -> str:
+    """The chat-completions URL for a configured base.
+
+    Measured 2026-12-11 against the shapes people actually type, because a wrong
+    URL is the most likely way someone's own key fails and a 404 says nothing
+    about why:
+
+      https://api.deepseek.com          -> .../v1/chat/completions
+      https://api.openai.com/v1         -> .../v1/chat/completions
+      http://localhost:11434/v1         -> .../v1/chat/completions
+      https://open.bigmodel.cn/api/paas/v4
+                                        -> .../api/paas/v4/chat/completions
+      https://x.openai.azure.com/openai/deployments/gpt4
+                                        -> .../chat/completions?api-version=…
+
+    The previous rule appended `/v1` unless the base already ended in `/v1` or in
+    `/chat/completions`. That is right for OpenAI, DeepSeek and Ollama, and wrong
+    for every gateway whose version segment is not `/v1` — Zhipu's is `/v4`, and
+    appending `/v1` to it produced a 404 on a URL the user typed correctly.
+
+    So the rule is now: if the path already carries a version-like segment, use it
+    as given; only add `/v1` when the path is bare. Azure is detected separately
+    because it needs an `api-version` query the others do not.
+    """
     if base.endswith('/chat/completions'):
         return base
-    return base + ('/chat/completions' if base.endswith('/v1') else '/v1/chat/completions')
+    parts = urlsplit(base)
+    path = parts.path.rstrip('/')
+    if 'openai.azure.com' in (parts.hostname or ''):
+        # Azure has no /v1; the deployment path identifies the resource and the
+        # API version travels as a query parameter.
+        version = '2024-06-01'
+        return urlunsplit((parts.scheme, parts.netloc, path + '/chat/completions',
+                           'api-version=' + version, ''))
+    # A version-like final segment: v1, v4, v1beta, paas/v4 …
+    if re.search(r'/(v\d+[a-z]*|openai|compatible|api/paas/v\d+)$', path):
+        return base.rstrip('/') + '/chat/completions'
+    if path.endswith('/v1'):
+        return base.rstrip('/') + '/chat/completions'
+    return base.rstrip('/') + '/v1/chat/completions'
 
 
 def _load_settings(env: Mapping[str, str]) -> _Settings:
@@ -1312,15 +1349,16 @@ class Analyzer:
         self.limits = limits.from_settings(settings.value_of)
 
     def _safe(self, value: Any) -> Any:
-        secret = self._settings.api_key
-        if isinstance(value, str):
-            return value.replace(secret, '[REDACTED]') if secret else value
-        if isinstance(value, list):
-            return [self._safe(v) for v in value]
-        if isinstance(value, dict):
-            return {self._safe(k): self._safe(v) for k, v in value.items()
-                    if str(k).lower() not in ('authorization', 'api_key', 'apikey', 'api-key')}
-        return value
+        """A copy safe to record, with the credential removed.
+
+        Delegates to `redact`, which drops credential-named fields by name
+        (fail-closed, independent of the value) rather than only replacing a
+        known string. The previous version was a bare `str.replace`, and a
+        one-character key therefore rewrote every string in the audit —
+        including field names, turning `kind` into `[REDACTED]ind`. A corrupted
+        audit is worse than none: it is the record of what the tool did.
+        """
+        return redact.redact(value, self._settings.api_key)
 
     def status(self) -> dict:
         settings = self._settings
@@ -1499,6 +1537,122 @@ class Analyzer:
         except AnalysisError as exc:
             exc.audit = self._audit(requests)
             raise
+
+    def diagnose(self) -> dict:
+        """Why the configured endpoint is or is not usable, in plain terms.
+
+        The settings page's test button already asks for one tiny answer, which
+        answers "does it work". This answers "if not, whose fault is it" — the
+        distinction a person needs, because the fixes are different:
+
+          not_configured      nothing to try yet; fill the form in
+          bad_base_url        the address itself is malformed
+          unauthorized        the key was rejected — wrong key, or wrong account
+          forbidden           the key is real but not entitled to this model
+          model_or_path       404: the path or the model name is wrong for this
+                              endpoint, and a missing version segment is the
+                              usual cause
+          unreachable         the address did not answer — wrong host, or a local
+                              service that is not running
+          rate_limited        the key works but is throttled
+          http_error          anything else, by status code
+
+        Each is derived from a status code or a connection error, never from a
+        message the provider wrote: those are untrusted text and may echo the
+        key back.
+        """
+        settings_now = self._settings
+        if settings_now.problem:
+            return {'ok': False, 'kind': 'not_configured', 'message': settings_now.problem}
+        endpoint = _endpoint(settings_now.base_url)
+        payload = {'model': settings_now.model,
+                   'messages': [{'role': 'user', 'content': 'ping'}],
+                   'max_tokens': 1, 'stream': False}
+        # 15 s, matching what Cherry Studio uses for its model check, with the
+        # connection phase shorter: a host that will not accept a TCP connection
+        # is not going to start, and waiting 15 s to be told that is worse than
+        # the answer is worth. Worst case here is 6 + 15 = 21 s.
+        timeout = httpx.Timeout(15.0, connect=6.0, write=8.0, pool=5.0)
+        try:
+            with httpx.Client(timeout=timeout, trust_env=False, proxy=self._proxy,
+                              follow_redirects=False) as client:
+                response = client.post(endpoint, json=payload,
+                                       headers={'Authorization': 'Bearer ' + settings_now.api_key})
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.NetworkError):
+            return {'ok': False, 'kind': 'unreachable', 'endpoint': endpoint,
+                    'message': '连不上这个地址（%s）。检查服务地址是否写对、'
+                               '本机服务是否已经启动。' % endpoint}
+        except httpx.TimeoutException:
+            return {'ok': False, 'kind': 'timeout', 'endpoint': endpoint,
+                    'message': '请求超时。地址可达，但服务没有及时回应。'}
+        except (ValueError, httpx.InvalidURL, httpx.HTTPError, ImportError, OSError) as exc:
+            return {'ok': False, 'kind': 'bad_base_url', 'endpoint': endpoint,
+                    'message': '服务地址无法使用（%s）。' % str(exc)[:120]}
+
+        if response.status_code == 200:
+            return {'ok': True, 'kind': 'ok', 'endpoint': endpoint,
+                    'message': '可以调用：%s / %s' % (endpoint, settings_now.model)}
+        # Never echo the body: a provider error can quote the key back.
+        table = {
+            401: ('unauthorized', '密钥被拒绝（401）。检查密钥是否复制完整、是否属于这个服务。'),
+            403: ('forbidden', '密钥有效但没有权限（403）。可能是这个账号未开通该模型。'),
+            404: ('model_or_path', '地址或模型名不对（404）。常见原因是服务地址少了或多了'
+                                  '版本路径（如 /v1），也可能是模型名的写法不属于这个服务商。'),
+            429: ('rate_limited', '被限流（429）。密钥可用，稍后重试或换额度更宽的账号。'),
+        }
+        kind, message = table.get(response.status_code,
+                                  ('http_error', '服务返回 HTTP %d。' % response.status_code))
+        return {'ok': False, 'kind': kind, 'endpoint': endpoint,
+                'status': response.status_code, 'message': message}
+
+    def list_models(self) -> dict:
+        """Ask the endpoint which models it offers.
+
+        Optional by nature: `/models` is part of the OpenAI surface but several
+        compatible gateways do not implement it, so failing here says nothing
+        about whether chat works. The caller must treat an empty list as "could
+        not ask", not as "this account has no models" — the settings page keeps
+        the model field free text and says why.
+        """
+        settings_now = self._settings
+        if settings_now.problem:
+            return {'ok': False, 'models': [], 'message': settings_now.problem}
+        base = settings_now.base_url.rstrip('/')
+        if base.endswith('/chat/completions'):
+            base = base[:-len('/chat/completions')]
+        # Same version-segment rule as `_endpoint`: use the path as given when it
+        # already carries one, add /v1 only when it does not.
+        if re.search(r'/(v\d+[a-z]*|compatible-mode/v\d+)$', base) or base.endswith('/v4'):
+            url = base + '/models'
+        else:
+            url = base + '/v1/models'
+        # 15 s, matching what Cherry Studio uses for its model check, with the
+        # connection phase shorter: a host that will not accept a TCP connection
+        # is not going to start, and waiting 15 s to be told that is worse than
+        # the answer is worth. Worst case here is 6 + 15 = 21 s.
+        timeout = httpx.Timeout(15.0, connect=6.0, write=8.0, pool=5.0)
+        try:
+            with httpx.Client(timeout=timeout, trust_env=False, proxy=self._proxy,
+                              follow_redirects=False) as client:
+                response = client.get(
+                    url, headers={'Authorization': 'Bearer ' + settings_now.api_key})
+        except (httpx.HTTPError, ValueError, ImportError, OSError):
+            return {'ok': False, 'models': [],
+                    'message': '读不到模型列表（地址连不上）。这不影响调用，'
+                               '可以直接手填模型名。'}
+        if response.status_code != 200:
+            return {'ok': False, 'models': [],
+                    'message': '这个服务没有提供模型列表（HTTP %d）。不影响调用，'
+                               '请直接填模型名。' % response.status_code}
+        try:
+            rows = json.loads(response.content).get('data')
+        except (ValueError, AttributeError):
+            return {'ok': False, 'models': [],
+                    'message': '模型列表的返回格式看不懂，请直接填模型名。'}
+        models = sorted({str(row.get('id')) for row in rows or []
+                         if isinstance(row, dict) and row.get('id')})[:300]
+        return {'ok': True, 'models': models,
+                'message': ('读到 %d 个模型。' % len(models)) if models else '列表是空的。'}
 
     def discover_structure(self, metadata: dict, notes: list, coverage: str,
                            total_pages, requests: list[dict],

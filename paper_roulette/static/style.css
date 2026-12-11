@@ -37,6 +37,20 @@
 .bridge-card .helper{margin:3px 0}
 .chip{display:inline-block;background:#eef2e3;border:1px solid #dfe6d2;border-radius:10px;padding:2px 9px;margin:2px 4px 2px 0;font-size:11px;color:#4f6350}
 
+/* The model list on the settings page: many chips, each one clickable. Wrapped
+   in a scroll box because a gateway can offer three hundred models, and a page
+   five screens tall is worse than a list you scroll. */
+.model-chips{max-height:220px;overflow-y:auto;display:flex;flex-wrap:wrap;gap:2px;padding:6px 0;border-top:1px solid var(--line)}
+button.chip{cursor:pointer;font-family:inherit}
+button.chip:hover{background:#e4ecd3;border-color:#c8d6ae}
+#endpoint-preview.error{color:#a3452f}
+
+/* The provider picker lines up with the settings rows but is not one of them:
+   it carries no value of its own, so counting it as a row would misreport how
+   many settings the page has. Same shape, different class. */
+.provider-row{display:grid;grid-template-columns:200px 1fr;gap:16px;align-items:start;padding:10px 0}
+.provider-row select{width:100%;max-width:420px;padding:7px 9px;border:1px solid var(--line);border-radius:6px;font:inherit;background:#fff}
+
 /* Literature type picker: the counts matter as much as the names, because the
    user is choosing against what the library actually holds. */
 .type-picker{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:7px;margin:8px 0 4px}

@@ -129,6 +129,53 @@ FIELD_BY_KEY = {field['key']: field for field in FIELDS}
 
 SECRET_KEYS = {field['key'] for field in FIELDS if field['kind'] == 'secret'}
 
+#: Known OpenAI-compatible endpoints, so the common case is a choice rather than
+#: a URL someone has to look up. Each entry is a *suggestion*: the fields stay
+#: free text, and a provider not listed here works the same way.
+#:
+#: `path` is what belongs in the base-URL box. Two shapes exist and the
+#: difference is the one that actually catches people out: OpenAI-style services
+#: want the version segment in the path (`/v1`, Zhipu's `/api/paas/v4`), while
+#: Ollama served locally wants it too but on a localhost address. The endpoint
+#: builder handles both — measured 2026-12-11 — but the box still has to be
+#: filled correctly in the first place, which is what this list is for.
+#:
+#: Only endpoints whose OpenAI-compatible chat route is documented are listed. A
+#: wrong entry here is worse than no entry: it produces a 404 that looks like the
+#: user's mistake.
+PROVIDERS = (
+    {'id': 'deepseek', 'name': 'DeepSeek', 'path': 'https://api.deepseek.com/v1',
+     'model': 'deepseek-chat', 'note': '官方接口，模型名如 deepseek-chat、deepseek-reasoner。'},
+    {'id': 'openai', 'name': 'OpenAI', 'path': 'https://api.openai.com/v1',
+     'model': 'gpt-4o-mini', 'note': '官方接口。'},
+    {'id': 'moonshot', 'name': '月之暗面 Kimi', 'path': 'https://api.moonshot.cn/v1',
+     'model': 'moonshot-v1-8k', 'note': '官方接口。'},
+    {'id': 'zhipu', 'name': '智谱 GLM', 'path': 'https://open.bigmodel.cn/api/paas/v4',
+     'model': 'glm-4-flash',
+     'note': '路径是 /api/paas/v4，不是 /v1；旧版本会拼错，现在按你填的路径走。'},
+    {'id': 'dashscope', 'name': '阿里通义千问',
+     'path': 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+     'model': 'qwen-plus', 'note': '兼容模式地址。'},
+    {'id': 'siliconflow', 'name': '硅基流动 SiliconFlow', 'path': 'https://api.siliconflow.cn/v1',
+     'model': '', 'note': '模型名形如 Qwen/Qwen2.5-7B-Instruct，可用下面的「读取模型列表」。'},
+    {'id': 'openrouter', 'name': 'OpenRouter', 'path': 'https://openrouter.ai/api/v1',
+     'model': '', 'note': '模型名形如 vendor/model，可用「读取模型列表」。'},
+    {'id': 'ollama', 'name': 'Ollama（本机）', 'path': 'http://localhost:11434/v1',
+     'model': 'llama3.2',
+     'note': '本机跑模型。需要在 ollama 里先 pull 过模型；密钥随便填一个非空值即可。'},
+    {'id': 'lmstudio', 'name': 'LM Studio（本机）', 'path': 'http://localhost:1234/v1',
+     'model': '', 'note': '本机跑模型，先在 LM Studio 里启动本地服务。'},
+    {'id': 'azure', 'name': 'Azure OpenAI',
+     'path': 'https://<资源名>.openai.azure.com/openai/deployments/<部署名>',
+     'model': '', 'note': '路径填到部署名为止，版本参数由工具补上。密钥用 Azure 的 key。'},
+    {'id': 'custom', 'name': '其他（自己填）', 'path': '', 'model': '',
+     'note': '任何兼容 OpenAI /chat/completions 的服务。填服务地址的根路径即可，'
+             '工具会按路径判断要不要补 /v1。'},
+)
+
+PROVIDER_BY_ID = {row['id']: row for row in PROVIDERS}
+
+
 #: Environment variable names this module filled in itself, from the file.
 #: A name here is not the caller's doing, so it must not outrank the file —
 #: otherwise a value laid in at startup would shadow the saved value that
@@ -292,6 +339,9 @@ def describe() -> dict:
         'path': str(CONFIG_PATH),
         'exists': CONFIG_PATH.exists(),
         'groups': [{'name': name, 'fields': items} for name, items in groups.items()],
+        # Suggestion list for the AI fields, so the common case is a choice
+        # rather than a URL to look up. The fields stay free text.
+        'providers': [dict(row) for row in PROVIDERS],
     }
 
 
