@@ -1760,14 +1760,14 @@ class Analyzer:
         sent = sum(row['chars'] for row in tried)
         if not best:
             return {'ok': False, 'detected': 0, 'tried': tried,
-                    'message': '连最小的一档都没能完整读回，没有测到可用上限。'
-                               '这不代表服务不能用——可能是模型没照格式回答。'}
+                    'message': '最小的那次测试也没能完整读回，没有测到可用的长度上限。'
+                               '这不代表服务不能用——可能是模型没有按格式回答。'}
         passed = sum(1 for r in tried if r['outcome'] == 'ok')
         return {'ok': True, 'detected': best, 'tried': tried,
-                'message': '实测能完整读入约 %d 字符（连续 %d 档通过）。'
+                'message': '这个服务能一次完整读入约 %d 个字符（连续 %d 次测试通过）。'
                            '可以把「单次请求字符上限」设为 %d 左右，留一点余量。'
                            % (best, passed, int(best * 0.9)),
-                'cost_note': '本次探测共发送约 %d 字符，按你自己的服务计费。' % sent}
+                'cost_note': '本次测试共发送约 %d 个字符，按你自己的服务计费。' % sent}
 
     def discover_structure(self, metadata: dict, notes: list, coverage: str,
                            total_pages, requests: list[dict],

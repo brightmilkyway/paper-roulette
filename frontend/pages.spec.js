@@ -104,7 +104,7 @@ test('测试连接与拉取模型列表是两个按钮', async ({ app }) => {
   await expect(app.page.locator('#fetch-models')).toBeVisible();
 });
 
-test('有「检测服务能吃多大」这个按钮，且不假装测过', async ({ app }) => {
+test('有「测量可用输入长度」这个按钮，且不假装测过', async ({ app }) => {
   // The measurement costs real calls on the user's own account, so in demo mode
   // it must say it did not measure rather than reporting a number.
   await app.ready('#settings');

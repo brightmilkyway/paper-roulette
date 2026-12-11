@@ -69,7 +69,7 @@ async function renderSettings(){
       </div></div>
     </section>`
     +data.groups.map(group).join('')
-    +`<section class="box"><div class="actions"><button id="save-settings" class="primary">保存设置</button><button id="test-settings" class="secondary">测试 AI 连接</button><button id="fetch-models" class="secondary">读取模型列表</button><button id="probe-context" class="secondary">检测服务能吃多大</button><button id="reload-settings" class="link-button">放弃改动</button></div><p class="helper" id="settings-status"></p><div id="model-list"></div><div id="probe-result"></div></section>`
+    +`<section class="box"><div class="actions"><button id="save-settings" class="primary">保存设置</button><button id="test-settings" class="secondary">测试 AI 连接</button><button id="fetch-models" class="secondary">读取模型列表</button><button id="probe-context" class="secondary">测量可用输入长度</button><button id="reload-settings" class="link-button">放弃改动</button></div><p class="helper" id="settings-status"></p><div id="model-list"></div><div id="probe-result"></div></section>`
     // Index maintenance lives here rather than on the home page: it is
     // something you come and do, not something to start an exploration with.
     +`<section class="box recover-card" id="recover-card">
@@ -168,28 +168,30 @@ async function renderSettings(){
   // How much input the service actually accepts. Worth a separate button from
   // "test connection": that one proves the address and key work, this one
   // measures a quantity, and it costs real calls to measure.
+  // Measures how many characters this service accepts in one request. Separate
+  // from "test connection": that one checks the address and key work, this one
+  // measures a length, and measuring costs a few real calls.
   const probe=$('#probe-context');
   if(probe)probe.onclick=()=>{
     const box=$('#probe-result');
-    // Say what it costs before spending it. Five probes at the default ladder
-    // send roughly 250,000 characters, which is not free on a paid account.
-    if(!confirm('这会真的发送几次很长的请求来测量上限（总量约 25 万字符），'
-      +'按你自己的服务计费。要继续吗？'))return;
-    box.innerHTML='<p class="helper">正在逐档测量…每档都要等一次完整回应，可能需要一两分钟。</p>';
+    // Say what it costs before spending it. Five trial requests send roughly
+    // 250,000 characters in total, which is not free on a paid account.
+    if(!confirm('这会真的发送几次很长的请求（合计约 25 万字符），按你自己的服务计费。要继续吗？'))return;
+    box.innerHTML='<p class="helper">正在测量……每次都要等一个完整回应，可能需要一两分钟。</p>';
     probe.disabled=true;
     api('/settings/probe',{}).then(result=>{
       const rows=(result.tried||[]).map(r=>{
-        const label={ok:'完整读回',truncated:'被截断',unreadable:'读不出标记',error:'被拒绝'}[r.outcome]||r.outcome;
+        const label={ok:'完整读入',truncated:'中间被截断',unreadable:'没读到标记',error:'请求被拒绝'}[r.outcome]||r.outcome;
         return `<tr><td>${Number(r.chars).toLocaleString()}</td><td>${esc(label)}</td>`
           +`<td>${(r.seen||[]).join(' ')}${r.detail?'<br><small>'+esc(r.detail)+'</small>':''}</td></tr>`;
       }).join('');
       box.innerHTML=`<p class="helper">${esc(result.message||'')}</p>`
-        +(rows?`<table class="probe-table"><tr><th>发送字符</th><th>结果</th><th>读回的标记</th></tr>${rows}</table>`:'')
+        +(rows?`<table class="probe-table"><tr><th>发送字符数</th><th>结果</th><th>读到的标记</th></tr>${rows}</table>`:'')
         +(result.cost_note?`<p class="helper">${esc(result.cost_note)}</p>`:'');
       if(result.ok&&result.detected){
-        // Offer to apply it rather than doing so silently: the detected number
-        // is a measurement under today's conditions, not a fact about the
-        // service, and the reader should see what is being set.
+        // Offer to apply it rather than doing so silently: the measured number
+        // holds under today's conditions, not for all time, and the reader
+        // should see what is being set before it is set.
         const apply=document.createElement('button');
         apply.className='secondary';
         apply.textContent=`把上限设为 ${Math.floor(result.detected*0.9).toLocaleString()}`;
