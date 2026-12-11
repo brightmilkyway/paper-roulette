@@ -1311,10 +1311,27 @@ def _chunk_records(records: list[dict], budget: int = CHUNK_JSON_CHARS) -> list[
 
 
 def _brief(card: dict, budget: int = 2600) -> dict:
-    """Round-robin dimensions; retain whole citations, never truncate quotations."""
-    out = {'title': str(card.get('title', ''))[:200], 'coverage': card.get('coverage', 'unknown'),
+    """A note reduced to fit a character budget, keeping whole citations.
+
+    Claims accumulate under one section per heading rather than one section per
+    claim. The previous version appended a *new* section for every claim, so a
+    note with five claims became five sections all headed 「原文分段 1」 —
+    measured 2026-12-11: a card whose final request held 18 notes arrived as 90
+    sections sharing one heading. Nothing was lost, but the shape was wrong, and
+    the model reading it saw the same heading ninety times.
+
+    Quotations are never truncated: a shortened quotation cannot be verified
+    against the source, and the whole point of carrying them is that they can.
+    """
+    out = {'title': str(card.get('title', ''))[:200],
+           'coverage': card.get('coverage', 'unknown'),
            'source_keys': card.get('source_keys', [])[:30], 'sections': []}
     sections = [s for s in card.get('sections', []) if isinstance(s, dict)]
+    by_heading: dict[str, dict] = {}
+
+    def snapshot():
+        return _json(out)
+
     for position in range(24):
         for section in sections:
             claims = section.get('claims', [])
@@ -1323,13 +1340,26 @@ def _brief(card: dict, budget: int = 2600) -> dict:
             claim = claims[position]
             if not isinstance(claim, dict):
                 continue
-            compact = {'text': str(claim.get('text', ''))[:500], 'kind': claim.get('kind', 'uncertain'),
+            heading = str(section.get('heading', ''))[:80]
+            compact = {'text': str(claim.get('text', ''))[:500],
+                       'kind': claim.get('kind', 'uncertain'),
                        'evidence': claim.get('evidence', [])[:2]}
-            entry = {'heading': str(section.get('heading', ''))[:80], 'claims': [compact]}
-            candidate = copy.deepcopy(out)
-            candidate['sections'].append(entry)
-            if len(_json(candidate)) <= budget:
-                out = candidate
+            # Grow in place when this heading is already present, so the note
+            # keeps one section per heading instead of one per claim.
+            if heading in by_heading:
+                by_heading[heading]['claims'].append(compact)
+            else:
+                entry = {'heading': heading, 'claims': [compact]}
+                by_heading[heading] = entry
+                out['sections'].append(entry)
+            if len(snapshot()) > budget:
+                # Undo this addition and stop: the budget is spent. Undoing
+                # matters because the size test is on the whole note.
+                if len(by_heading[heading]['claims']) > 1:
+                    by_heading[heading]['claims'].pop()
+                else:
+                    out['sections'].remove(by_heading.pop(heading))
+                return out
     return out
 
 
@@ -2175,10 +2205,30 @@ class Analyzer:
                 'figure_caption_citations': figure_citations}
         available = self.limits.trimming_budget - len(_SYSTEM) - len(task) - len(_json(data)) - 100
         note_budget = min(2600, max(200, available // max(len(notes), 1) - 4))
+        before = sum(len(section.get('claims') or [])
+                     for note in notes
+                     for section in note.get('sections') or [])
         bounded_notes = [_brief(note, note_budget) for note in notes]
         while bounded_notes and len(_json(bounded_notes)) > available:
             bounded_notes.pop()
             warnings.append('最终分析证据预算有限，部分分段笔记未进入最终模型请求。')
+        after = sum(len(section.get('claims') or [])
+                    for note in bounded_notes
+                    for section in note.get('sections') or [])
+        # Report the loss, because it was invisible and that is why it went
+        # unnoticed: the trimming happens per note, one claim at a time, and
+        # nothing said how much was being left out. Measured 2026-12-11 on nine
+        # papers: with the default ceiling each note's share is about 780
+        # characters, a claim with its quotation is 250–400, so only 28–34 of
+        # the 65–90 extracted claims reached this request. Raising the ceiling
+        # lifts it to 64–90.
+        if before and after < before:
+            warnings.append(
+                '最终报告只用到 %d 条已核验论断中的 %d 条（%.0f%%）；'
+                '其余因单次请求字符预算未进入这一轮。'
+                '需要更大覆盖可在设置页调高「单次请求字符上限」（当前 %s）。'
+                % (before, after, after / before * 100,
+                   self.limits.input_limit or '不限'))
         data['verified_extracts_and_inferences'] = bounded_notes
         final_allowed = _pool(bounded_notes)
 
