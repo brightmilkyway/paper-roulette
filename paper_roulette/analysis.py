@@ -1684,6 +1684,91 @@ class Analyzer:
         return {'ok': True, 'models': models,
                 'message': ('读到 %d 个模型。' % len(models)) if models else '列表是空的。'}
 
+    def probe_context(self, sizes: tuple[int, ...] = (8_000, 16_000, 32_000,
+                                                      64_000, 128_000)) -> dict:
+        """Measure how much input this endpoint actually accepts.
+
+        Three markers are buried at roughly 5%, 50% and 95% of a payload of a
+        known size, and the model is asked to read them back. That is the part
+        which matters: several gateways accept an oversized request and return
+        200 while silently dropping the middle, so "did it answer" is not the
+        question. A reply carrying all three markers means the whole payload
+        reached the model; one carrying only the last marker means the middle
+        was cut.
+
+        The payload is JSON, so its serialized length is what is measured — the
+        request is `_json(data)`, not the raw string.
+
+        Costs a real call per size. At the default sizes that is about 250,000
+        characters in total across five probes, so the result carries a note
+        saying so rather than spending silently.
+        """
+        marker_head, marker_mid, marker_tail = 'A7K2', 'B9M4', 'C3P8'
+        settings_now = self._settings
+        if settings_now.problem:
+            return {'ok': False, 'detected': 0, 'tried': [],
+                    'message': settings_now.problem}
+
+        task = ('用户会给你一段很长的填充文本，里面藏着三个标记。'
+                '只回答你实际看到的标记，用逗号分隔，不要解释。'
+                '看不到的标记不要猜。返回 JSON：{"seen":["…"]}')
+        tried = []
+        best = 0
+        # The probe has to be able to send more than the configured ceiling —
+        # otherwise it can only ever confirm the number it was given, and
+        # raising the ceiling would be impossible to inform. So it runs with the
+        # guard lifted, and puts it back afterwards. The guard is a limit on
+        # ordinary analysis; a measurement is not ordinary analysis.
+        original = self.limits
+        self.limits = limits.Limits(input_chars='0')
+        try:
+            for size in sizes:
+                # Build a payload whose *serialized* size is close to `size`.
+                head = ('标记甲=' + marker_head + '。')
+                mid = ('标记乙=' + marker_mid + '。')
+                tail = ('标记丙=' + marker_tail + '。')
+                filler = '填充'
+                # Layout: head at the start, mid near the middle, tail at the end.
+                first = max(0, size // 2 - len(head) - len(mid) // 2)
+                second = max(0, size - len(head) - len(mid) - len(tail) - first)
+                body = head + filler * (first // len(filler)) + mid \
+                    + filler * (second // len(filler)) + tail
+                data = {'text': body[:size]}
+                actual = len(_json(data))
+                try:
+                    answer = self._call('context:probe', data, task, [], max_tokens=400)
+                except AnalysisError as exc:
+                    tried.append({'chars': actual, 'outcome': 'error',
+                                  'detail': str(exc)[:120]})
+                    break
+                seen = answer.get('seen')
+                seen_text = ' '.join(str(x) for x in seen) if isinstance(seen, list) else str(seen)
+                found = [m for m in (marker_head, marker_mid, marker_tail) if m in seen_text]
+                if len(found) == 3:
+                    best = actual
+                    tried.append({'chars': actual, 'outcome': 'ok', 'seen': found})
+                    continue
+                if found:
+                    # It answered and read *some* markers: the payload was cut.
+                    tried.append({'chars': actual, 'outcome': 'truncated', 'seen': found})
+                else:
+                    tried.append({'chars': actual, 'outcome': 'unreadable', 'seen': []})
+                break
+        finally:
+            self.limits = original
+
+        sent = sum(row['chars'] for row in tried)
+        if not best:
+            return {'ok': False, 'detected': 0, 'tried': tried,
+                    'message': '连最小的一档都没能完整读回，没有测到可用上限。'
+                               '这不代表服务不能用——可能是模型没照格式回答。'}
+        passed = sum(1 for r in tried if r['outcome'] == 'ok')
+        return {'ok': True, 'detected': best, 'tried': tried,
+                'message': '实测能完整读入约 %d 字符（连续 %d 档通过）。'
+                           '可以把「单次请求字符上限」设为 %d 左右，留一点余量。'
+                           % (best, passed, int(best * 0.9)),
+                'cost_note': '本次探测共发送约 %d 字符，按你自己的服务计费。' % sent}
+
     def discover_structure(self, metadata: dict, notes: list, coverage: str,
                            total_pages, requests: list[dict],
                            warnings: list | None = None) -> list[dict]:

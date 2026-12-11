@@ -45,6 +45,12 @@ button.chip{cursor:pointer;font-family:inherit}
 button.chip:hover{background:#e4ecd3;border-color:#c8d6ae}
 #endpoint-preview.error{color:#a3452f}
 
+/* The context probe's result table. Small and plain: it exists to show which
+   sizes were fully read and which were not, not to look like a chart. */
+.probe-table{border-collapse:collapse;margin:8px 0;font-size:13px}
+.probe-table th,.probe-table td{border:1px solid var(--line);padding:4px 10px;text-align:left}
+.probe-table th{background:#f2f4ec;font-weight:600}
+
 /* The provider picker lines up with the settings rows but is not one of them:
    it carries no value of its own, so counting it as a row would misreport how
    many settings the page has. Same shape, different class. */

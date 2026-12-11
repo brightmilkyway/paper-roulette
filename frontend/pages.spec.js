@@ -104,6 +104,20 @@ test('测试连接与拉取模型列表是两个按钮', async ({ app }) => {
   await expect(app.page.locator('#fetch-models')).toBeVisible();
 });
 
+test('有「检测服务能吃多大」这个按钮，且不假装测过', async ({ app }) => {
+  // The measurement costs real calls on the user's own account, so in demo mode
+  // it must say it did not measure rather than reporting a number.
+  await app.ready('#settings');
+  const probe = app.page.locator('#probe-context');
+  await expect(probe).toBeVisible();
+  // It asks before spending anything.
+  app.page.once('dialog', dialog => dialog.accept());
+  await probe.click();
+  const box = app.page.locator('#probe-result');
+  await expect(box).not.toContainText('正在逐档测量…', { timeout: 20_000 });
+  await expect(box).toContainText(/演示模式|没有测到|实测/);
+});
+
 test('读取模型列表：拿到就可选，拿不到就说可以手填', async ({ app }) => {
   // Two honest outcomes, because `/models` is part of the OpenAI surface but
   // several compatible gateways do not implement it:

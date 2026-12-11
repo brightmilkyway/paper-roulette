@@ -1278,6 +1278,25 @@ def create_app(gateway=None, analyzer=None, store=None):
                     'message': '演示模式：不会真的连接 AI 服务，请直接填模型名。'}
         return analyzer.list_models()
 
+    @app.post('/api/settings/probe')
+    def settings_probe():
+        """Measure how much input the configured endpoint actually accepts.
+
+        Sends a few growing payloads with markers buried at 5%, 50% and 95%, and
+        reports the largest size whose markers all came back. "It answered" is
+        not the test: several gateways return 200 on an oversized request while
+        dropping the middle, and only the middle marker reveals that.
+
+        This costs a real call per size — about 250,000 characters at the default
+        ladder — so the result carries the amount sent and the page warns before
+        it starts.
+        """
+        analyzer = app.state.analyzer
+        if not isinstance(analyzer, Analyzer):
+            return {'ok': False, 'detected': 0, 'tried': [],
+                    'message': '演示模式：不会真的连接 AI 服务。'}
+        return analyzer.probe_context()
+
     @app.post('/api/settings/preview')
     def settings_preview(body: dict = Body(default={})):
         """What request URL a base URL would actually produce.
