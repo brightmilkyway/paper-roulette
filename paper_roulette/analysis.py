@@ -1759,8 +1759,10 @@ class Analyzer:
 
         sent = sum(row['chars'] for row in tried)
         if not best:
+            # 「最宽松」而非「最小」：说的是这次测试有多容易通过，不是它的
+            # 长度有多大。「最小的那次测试」会让人以为在讲字符数。
             return {'ok': False, 'detected': 0, 'tried': tried,
-                    'message': '最小的那次测试也没能完整读回，没有测到可用的长度上限。'
+                    'message': '最宽松的那次测试也没能完整读回，没有测到可用的长度上限。'
                                '这不代表服务不能用——可能是模型没有按格式回答。'}
         passed = sum(1 for r in tried if r['outcome'] == 'ok')
         return {'ok': True, 'detected': best, 'tried': tried,
